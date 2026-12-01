@@ -1,0 +1,14 @@
+{
+  "name": "audiobook-epub-reader",
+  "version": "1.0.0",
+  "private": true,
+  "description": "輕量、免建置、完全在瀏覽器端運作的 EPUB 有聲書閱讀器",
+  "main": "serve.js",
+  "scripts": {
+    "start": "node serve.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

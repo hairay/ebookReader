@@ -146,7 +146,7 @@
   </footer>
 </div>
 
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite"></div>
 
 <script>
 "use strict";
@@ -169,10 +169,15 @@ let bookMeta = { title:"", creator:"" };
 let bookKey = "";
 let chapterIdx = -1;
 let chapterAudio = null;   // { path, mime } 或 null
-let pendingPlay = false, pendingSeek = 0, pendingHash = "";
+let pendingPlay = false, pendingSeek = 0;
 let chapterLoadSeq = 0;
-let blobUrls = [];         // 本輪章節建立的 blob URL,換頁時釋放
-let resCache = {};         // 章節內資源路徑 -> blob URL
+let loadingBook = false;   // 解析中的書,防止拖曳/選檔併發載入
+let draggingSeek = false;  // 進度條拖曳中,抑制 timeupdate 覆寫滑桿位置
+let resCache = {};         // 整本書的資源快取:zip 內路徑 -> blob URL(關書時一次釋放)
+let resCacheOrder = [];    // 依插入順序記錄,超出上限時由舊到新釋放
+let resCacheSizes = {};    // 各 blob 佔用位元組數
+let resCacheBytes = 0;
+const MAX_RES_CACHE_BYTES = 50 * 1024 * 1024; // 資源快取上限 50MB
 let saveTick = 0;
 
 function loadFontScale(){
@@ -218,9 +223,11 @@ function joinPath(base, rel){
 }
 function normKey(p){ return joinPath("", String(p || "").replace(/^\.\//,"")); }
 
-/* 在 zip 中找檔案:先精確比對,再試 URL 解碼、大小寫容錯,最後用「audio/NN」前綴容錯 */
-function findZipFile(rel, baseDir){
-  if(!zip || !rel) return null;
+/* 在 zip 中找檔案:先精確比對,再試 URL 解碼、大小寫容錯,最後用「audio/NN」前綴容錯
+ * z 可省略,預設為目前開啟的書(解析尚未 commit 的新書時需明確傳入) */
+function findZipFile(rel, baseDir, z){
+  z = z || zip;
+  if(!z || !rel) return null;
   const cands = [rel];
   try{
     const dec = decodeURIComponent(rel);
@@ -228,44 +235,57 @@ function findZipFile(rel, baseDir){
   }catch(e){}
   for(const c of cands){
     const full = joinPath(baseDir || "", c);
-    const f = zip.file(full);
+    const f = z.file(full);
     if(f) return f;
   }
   // 大小寫容錯比對
   const lowerCands = cands.map(c => joinPath(baseDir || "", c).toLowerCase());
-  const allNames = Object.keys(zip.files);
+  const allNames = Object.keys(z.files);
   for(const lc of lowerCands){
-    const hit = allNames.find(n => !zip.files[n].dir && n.toLowerCase() === lc);
-    if(hit) return zip.file(hit);
+    const hit = allNames.find(n => !z.files[n].dir && n.toLowerCase() === lc);
+    if(hit) return z.file(hit);
   }
   // 音檔容錯:audio/01_xxx.mp3 → 找同前綴音檔(應對檔名未標準化的書)
   const m = rel.match(/audio\/(\d{2})[^\/]*\.(mp3|m4a|ogg|wav)$/i);
   if(m){
     const prefix = joinPath(baseDir || "", "audio/" + m[1]).toLowerCase();
     const name = allNames.find(n => n.toLowerCase().startsWith(prefix) && /\.(mp3|m4a|ogg|wav)$/i.test(n));
-    if(name) return zip.file(name);
+    if(name) return z.file(name);
   }
   return null;
 }
 
-/* 讀 zip 內文字檔 */
-async function readText(path){
-  const f = findZipFile(path, "");
+/* 讀 zip 內文字檔(z 可省略,預設為目前開啟的書) */
+async function readText(z, path){
+  const f = findZipFile(path, "", z);
   if(!f) return null;
   return await f.async("string");
 }
 
-/* 產生資源 blob URL(附 MIME、計入待釋放清單) */
+/* 產生資源 blob URL 並放入整本書的快取(超出 50MB 時由舊到新釋放) */
+function cacheBlob(f, buf, mime){
+  const url = URL.createObjectURL(new Blob([buf], { type: mime }));
+  resCache[f.name] = url;
+  resCacheOrder.push(f.name);
+  resCacheSizes[f.name] = buf.byteLength;
+  resCacheBytes += buf.byteLength;
+  while(resCacheBytes > MAX_RES_CACHE_BYTES && resCacheOrder.length > 1){
+    const oldest = resCacheOrder.shift();
+    URL.revokeObjectURL(resCache[oldest]);
+    resCacheBytes -= resCacheSizes[oldest] || 0;
+    delete resCache[oldest];
+    delete resCacheSizes[oldest];
+  }
+  return url;
+}
 async function toBlobURL(rel, baseDir, mime, seq){
   const f = findZipFile(rel, baseDir);
   if(!f) return null;
   if(resCache[f.name]) return resCache[f.name];
   const buf = await f.async("arraybuffer");
   if(seq != null && seq !== chapterLoadSeq) return null;
-  if(resCache[f.name]) return resCache[f.name];
-  const url = URL.createObjectURL(new Blob([buf], { type: mime || mimeOf(f.name) }));
-  blobUrls.push(url); resCache[f.name] = url;
-  return url;
+  if(resCache[f.name]) return resCache[f.name]; // 等待期間可能已被其他請求填入
+  return cacheBlob(f, buf, mime || mimeOf(f.name));
 }
 
 const MIME = {
@@ -278,9 +298,8 @@ const MIME = {
 function mimeOf(path){ const e = baseOf(path).split(".").pop().toLowerCase(); return MIME[e] || "application/octet-stream"; }
 
 function revokeAllBlobs(){
-  blobUrls.forEach(u => URL.revokeObjectURL(u));
-  blobUrls = [];
-  resCache = {};
+  resCacheOrder.forEach(n => URL.revokeObjectURL(resCache[n]));
+  resCache = {}; resCacheOrder = []; resCacheSizes = {}; resCacheBytes = 0;
 }
 
 function resetAudio(){
@@ -303,6 +322,11 @@ function sanitizeDoc(root){
         el.removeAttribute(attr.name);
         continue;
       }
+      if(name === "style"){
+        // inline style 無法執行腳本,但移除 expression()/javascript: 等 legacy 手法
+        el.setAttribute("style", sanitizeCss(attr.value));
+        continue;
+      }
       if(["href", "xlink:href", "src", "poster", "data", "action"].includes(name)){
         const cleaned = attr.value.replace(/[\u0000-\u001F\u007F\s]+/g, "");
         if(DANGEROUS_URI_RE.test(cleaned)){
@@ -317,25 +341,28 @@ function sanitizeCss(css){
   return String(css || "")
     .replace(/<\/\s*style/gi, "")
     .replace(/expression\s*\(/gi, "disabled(")
-    .replace(/url\(\s*(['"]?)\s*(?:javascript|vbscript):[^)]*\)/gi, "url()");
+    .replace(/url\(\s*(['"]?)\s*(?:javascript|vbscript):[^)]*\)/gi, "url()")
+    // 經 rewriteCssUrls 展開後仍殘留的 @import 一律移除(皆為非本地來源)
+    .replace(/@import[^;]+;/gi, "");
 }
 
 /* ---------- 目錄解析(支援 EPUB 3 nav.xhtml 與 EPUB 2 toc.ncx) ---------- */
-function recordTocTitle(baseDir, rawHref, title){
+function recordTocTitle(map, baseDir, rawHref, title){
   const pathPart = String(rawHref || "").split("#")[0];
   const label = String(title || "").replace(/\s+/g, " ").trim();
   if(!pathPart || !label) return;
   const key = normKey(joinPath(baseDir, pathPart));
-  if(!tocTitles[key]) tocTitles[key] = label;
+  if(!map[key]) map[key] = label;
 }
 
-async function parseTocTitles(odoc){
-  tocTitles = {};
-  const navItem = Object.values(manifest).find(m => /\bnav\b/.test(m.props) && /xhtml|html/.test(m.type));
+/* 解析目錄標題,回傳 { 正規化路徑 -> 標題 }(不改動全域狀態) */
+async function parseTocTitles(z, odoc, manifestMap, opfDirectory){
+  const titles = {};
+  const navItem = Object.values(manifestMap).find(m => /\bnav\b/.test(m.props) && /xhtml|html/.test(m.type));
   if(navItem){
-    const navPath = joinPath(opfDir, navItem.href);
+    const navPath = joinPath(opfDirectory, navItem.href);
     const navDir = dirOf(navPath);
-    const navText = await readText(navPath);
+    const navText = await readText(z, navPath);
     if(navText){
       const ndoc = new DOMParser().parseFromString(navText, "text/html");
       const navs = [...ndoc.querySelectorAll("nav")];
@@ -345,29 +372,30 @@ async function parseTocTitles(odoc){
         return /\btoc\b/.test(epubType) || role === "doc-toc";
       }) || navs[0];
       if(tocNav){
-        tocNav.querySelectorAll("a[href]").forEach(a => recordTocTitle(navDir, a.getAttribute("href"), a.textContent));
+        tocNav.querySelectorAll("a[href]").forEach(a => recordTocTitle(titles, navDir, a.getAttribute("href"), a.textContent));
       }
     }
   }
-  if(Object.keys(tocTitles).length > 0) return;
+  if(Object.keys(titles).length > 0) return titles;
 
   // EPUB 2 NCX 回退
   const spineEl = odoc.querySelector("spine");
   const tocId = spineEl ? spineEl.getAttribute("toc") : "";
-  const ncxItem = (tocId && manifest[tocId]) || Object.values(manifest).find(m => m.type === "application/x-dtbncx+xml");
+  const ncxItem = (tocId && manifestMap[tocId]) || Object.values(manifestMap).find(m => m.type === "application/x-dtbncx+xml");
   if(ncxItem){
-    const ncxPath = joinPath(opfDir, ncxItem.href);
+    const ncxPath = joinPath(opfDirectory, ncxItem.href);
     const ncxDir = dirOf(ncxPath);
-    const ncxText = await readText(ncxPath);
+    const ncxText = await readText(z, ncxPath);
     if(ncxText){
       const ncxDoc = new DOMParser().parseFromString(ncxText, "text/xml");
       ncxDoc.querySelectorAll("navPoint").forEach(np => {
         const lbl = np.querySelector("navLabel > text");
         const content = np.querySelector("content[src]");
-        if(lbl && content) recordTocTitle(ncxDir, content.getAttribute("src"), lbl.textContent);
+        if(lbl && content) recordTocTitle(titles, ncxDir, content.getAttribute("src"), lbl.textContent);
       });
     }
   }
+  return titles;
 }
 
 /* ---------- 開啟 / 關閉 EPUB ---------- */
@@ -380,7 +408,7 @@ function closeBook(){
   zip = null; opfDir = ""; manifest = {}; spine = []; chapters = []; tocTitles = {};
   bookMeta = { title:"", creator:"" }; bookKey = "";
   chapterIdx = -1; chapterAudio = null;
-  pendingPlay = false; pendingSeek = 0; pendingHash = "";
+  pendingPlay = false; pendingSeek = 0;
   $("toc").innerHTML = "";
   $("fileInput").value = "";
   $("app").hidden = true; $("bar").hidden = true; $("welcome").hidden = false;
@@ -392,10 +420,12 @@ function closeBook(){
 }
 
 async function loadEpub(file){
+  if(loadingBook){ toast("正在載入另一本書，請稍候"); return; }
   const errEl = $("err");
   errEl.textContent = "";
   $("openBtn").disabled = true;
   $("hint").textContent = "正在解析電子書...";
+  loadingBook = true;
   try{
     const nextZip = await JSZip.loadAsync(file);
 
@@ -416,42 +446,49 @@ async function loadEpub(file){
     const odoc = new DOMParser().parseFromString(opfText, "text/xml");
     if(odoc.querySelector("parsererror")) throw new Error("OPF XML 格式解析失敗");
 
-    // 先切換全域 zip 再進行後續讀取，並清掉上一本書資源
-    chapterLoadSeq++;
-    resetAudio();
-    revokeAllBlobs();
-    zip = nextZip;
-    opfDir = nextOpfDir;
-
     const getMeta = tag => {
       const el = odoc.querySelector(tag) || odoc.getElementsByTagNameNS("*", tag)[0];
       return el ? el.textContent.trim() : "";
     };
-    bookMeta.title   = getMeta("title") || file.name.replace(/\.epub$/i, "");
-    bookMeta.creator = getMeta("creator");
+    const nextMeta = {
+      title: getMeta("title") || file.name.replace(/\.epub$/i, ""),
+      creator: getMeta("creator")
+    };
 
-    manifest = {};
+    const nextManifest = {};
     odoc.querySelectorAll("manifest > item").forEach(it => {
       const id = it.getAttribute("id");
       if(!id) return;
-      manifest[id] = {
+      nextManifest[id] = {
         href: it.getAttribute("href") || "",
         type: it.getAttribute("media-type") || "",
         props: it.getAttribute("properties") || ""
       };
     });
-    spine = [...odoc.querySelectorAll("spine > itemref")].map(r => {
-      const m = manifest[r.getAttribute("idref")];
+    const nextSpine = [...odoc.querySelectorAll("spine > itemref")].map(r => {
+      const m = nextManifest[r.getAttribute("idref")];
       return m ? { id: r.getAttribute("idref"), href: m.href, props: m.props, type: m.type } : null;
     }).filter(Boolean);
 
     // 3. 目錄標題:優先 nav.xhtml,其次 toc.ncx,最後用檔名
-    await parseTocTitles(odoc);
+    const nextTocTitles = await parseTocTitles(nextZip, odoc, nextManifest, nextOpfDir);
 
     // 4. 章節清單(排除目錄頁)
-    chapters = spine.filter(s => !/\bnav\b/.test(s.props) && /xhtml|html/.test(s.type));
-    if(chapters.length === 0) throw new Error("此 EPUB 沒有可閱讀的章節");
+    const nextChapters = nextSpine.filter(s => !/\bnav\b/.test(s.props) && /xhtml|html/.test(s.type));
+    if(nextChapters.length === 0) throw new Error("此 EPUB 沒有可閱讀的章節");
 
+    /* ---- 解析全部成功,此處才一次切換全域狀態 ----
+     * 失敗(拋出例外)時不會更動任何全域,舊書狀態保持完整 rollback */
+    chapterLoadSeq++;
+    resetAudio();
+    revokeAllBlobs();
+    zip = nextZip;
+    opfDir = nextOpfDir;
+    manifest = nextManifest;
+    spine = nextSpine;
+    chapters = nextChapters;
+    tocTitles = nextTocTitles;
+    bookMeta = nextMeta;
     bookKey = "ab:" + file.name + ":" + file.size;
 
     // 5. 顯示 UI + 目錄
@@ -460,7 +497,7 @@ async function loadEpub(file){
     $("welcome").hidden = true; $("app").hidden = false; $("bar").hidden = false;
 
     // 6. 恢復上次進度
-    let start = 0; pendingSeek = 0; pendingPlay = false; pendingHash = "";
+    let start = 0; pendingSeek = 0; pendingPlay = false;
     try{
       const saved = JSON.parse(localStorage.getItem(bookKey) || "null");
       if(saved && chapters[saved.ch]){
@@ -473,6 +510,7 @@ async function loadEpub(file){
     console.error(err);
     errEl.textContent = "無法開啟此檔案：" + (err && err.message ? err.message : err);
   }finally{
+    loadingBook = false;
     $("openBtn").disabled = false;
     $("hint").textContent = "也可以直接把 .epub 檔拖曳到這個視窗";
   }
@@ -548,7 +586,7 @@ function scrollToHash(idoc, hash){
 function handleBookLink(rawHref, chDir, idoc){
   const href = String(rawHref || "").trim();
   if(!href) return;
-  if(/^https?:\/\//i.test(href)){
+  if(/^(https?:|mailto:|tel:)/i.test(href)){
     window.open(href, "_blank", "noopener,noreferrer");
     return;
   }
@@ -568,46 +606,52 @@ function handleBookLink(rawHref, chDir, idoc){
     if(idx === chapterIdx){
       scrollToHash(idoc, hashPart);
     }else{
-      pendingHash = hashPart;
-      openChapter(idx, false);
+      openChapter(idx, false, hashPart);
     }
   }else{
     toast("無法跳轉：" + href);
   }
 }
 
-async function openChapter(i, autoPlay){
+async function openChapter(i, autoPlay, hashArg){
   if(!chapters.length) return;
   const seq = ++chapterLoadSeq;
+  const hash = hashArg || "";
   i = Math.max(0, Math.min(chapters.length - 1, i));
   const ch = chapters[i];
   const chPath = joinPath(opfDir, ch.href);
   const chDir = dirOf(chPath);
-  const raw = await readText(chPath);
+  const raw = await readText(zip, chPath);
   if(seq !== chapterLoadSeq) return;
   if(raw == null){ toast("找不到章節檔案：" + ch.href); return; }
 
-  // 停掉舊音檔、釋放上一章的 blob
+  // 停掉舊音檔(資源快取為整本書生命週期,換頁時不釋放,關書/換書才 revoke)
   resetAudio();
-  revokeAllBlobs();
   chapterIdx = i;
   pendingPlay = !!autoPlay || pendingPlay;
 
   const doc = parseChapterDom(raw, ch.type);
 
-  // 找出本章音檔:先比對 manifest 的 audioNN,再退回掃描 <audio src> 與 <audio><source src>
+  // 找出本章音檔:先比對 manifest 的 audioNN(相容 audio1 與 audio01),再退回掃描 <audio src> 與 <audio><source src>
   chapterAudio = null;
   const mNum = ch.id.match(/\d+/);
-  if(mNum && manifest["audio" + mNum[0]]){
-    const mAudio = manifest["audio" + mNum[0]];
-    chapterAudio = { path: joinPath(opfDir, mAudio.href), mime: mAudio.type || mimeOf(mAudio.href) };
+  if(mNum){
+    const mA = manifest["audio" + String(Number(mNum[0]))] || manifest["audio" + mNum[0]];
+    if(mA) chapterAudio = { path: joinPath(opfDir, mA.href), mime: mA.type || mimeOf(mA.href) };
   }
   if(!chapterAudio){
-    const aEl = doc.querySelector("audio[src], audio source[src]");
-    const aSrc = aEl ? aEl.getAttribute("src") : "";
-    if(aSrc){
-      const f = findZipFile(aSrc, chDir);
-      if(f) chapterAudio = { path: f.name, mime: mimeOf(f.name) };
+    // 依序嘗試 <audio src> 與所有 <source>,取第一個能在 zip 內找到的格式
+    for(const a of doc.querySelectorAll("audio")){
+      const candSrcs = [];
+      if(a.getAttribute("src")) candSrcs.push(a.getAttribute("src"));
+      for(const s of a.querySelectorAll("source")){
+        if(s.getAttribute("src")) candSrcs.push(s.getAttribute("src"));
+      }
+      for(const cand of candSrcs){
+        const f = findZipFile(cand, chDir);
+        if(f){ chapterAudio = { path: f.name, mime: mimeOf(f.name) }; break; }
+      }
+      if(chapterAudio) break;
     }
   }
   if(!chapterAudio){
@@ -687,9 +731,8 @@ async function openChapter(i, autoPlay){
     const idoc = pageEl.contentDocument;
     if(!idoc) return;
     applyFontToIframe(idoc);
-    if(pendingHash){
-      scrollToHash(idoc, pendingHash);
-      pendingHash = "";
+    if(hash){
+      scrollToHash(idoc, hash);
     }
     idoc.addEventListener("click", e => {
       const b = e.target.closest && e.target.closest(".play-lesson");
@@ -735,7 +778,11 @@ async function rewriteCssUrls(css, baseDir, seq, seenCss){
   const importRe = /@import\s+(?:url\(\s*(['"]?)([^'")]+)\1\s*\)|(['"])([^'"]+)\3)[^;]*;/gi;
   for(const m of [...css.matchAll(importRe)]){
     const impHref = (m[2] || m[4] || "").trim();
-    if(!impHref || /^(data|blob|https?):/i.test(impHref)) continue;
+    // 非本地(遠端/data:/協議相對)或無法解析的 @import 一律移除,避免書籍內文向外部發請求
+    if(!impHref || /^(data|blob|https?):/i.test(impHref)){
+      css = css.split(m[0]).join("");
+      continue;
+    }
     const f = findZipFile(impHref, baseDir);
     if(f && !seenCss.has(f.name)){
       seenCss.add(f.name);
@@ -753,6 +800,10 @@ async function rewriteCssUrls(css, baseDir, seq, seenCss){
   for(const m of [...css.matchAll(re)]){
     const v = m[2].trim();
     if(!v || v.startsWith("#") || /^(data|blob|https?|javascript|vbscript):/i.test(v)) continue;
+    if(v.startsWith("//")){ // 協議相對的遠端 URL 同樣移除
+      css = css.split(m[0]).join("url()");
+      continue;
+    }
     const url = await toBlobURL(v, baseDir, mimeOf(v), seq);
     if(seq !== chapterLoadSeq) return "";
     if(url) css = css.split(m[0]).join("url(" + url + ")");
@@ -774,7 +825,7 @@ function updateNowUI(){
     $("seek").value = 0;
     $("time").textContent = "0:00 / 0:00";
   }else{
-    $("seek").value = (audioEl.currentTime / audioEl.duration) * 100 || 0;
+    if(!draggingSeek) $("seek").value = (audioEl.currentTime / audioEl.duration) * 100 || 0;
     $("time").textContent = fmt(audioEl.currentTime) + " / " + fmt(audioEl.duration);
   }
 }
@@ -788,7 +839,7 @@ audioEl.addEventListener("loadedmetadata", () => {
   updateNowUI();
 });
 audioEl.addEventListener("timeupdate", () => {
-  if(isFinite(audioEl.duration)){
+  if(isFinite(audioEl.duration) && !draggingSeek){
     $("seek").value = (audioEl.currentTime / audioEl.duration) * 100 || 0;
     $("time").textContent = fmt(audioEl.currentTime) + " / " + fmt(audioEl.duration);
   }
@@ -805,7 +856,12 @@ audioEl.addEventListener("ended", () => {
 });
 
 $("seek").addEventListener("input", e => {
+  draggingSeek = true;
   if(isFinite(audioEl.duration)) audioEl.currentTime = (e.target.value / 100) * audioEl.duration;
+});
+$("seek").addEventListener("change", () => {
+  draggingSeek = false;
+  updateNowUI();
 });
 $("speed").addEventListener("change", e => {
   audioEl.playbackRate = Number(e.target.value) || 1;

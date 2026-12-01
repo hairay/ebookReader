@@ -6,7 +6,10 @@
 
 ```text
 .
-├── serve.js             # 簡易靜態檔案伺服器（支援 Range 請求與基本安全防護）
+├── serve.js             # 簡易靜態檔案伺服器（支援 Range、ETag/304 與基本安全防護）
+├── package.json         # npm scripts（start / test）
+├── test/
+│   └── serve.test.js    # 伺服器行為測試（node --test）
 └── reader/
     ├── index.html       # 閱讀器主程式（單一 HTML 檔）
     └── jszip.min.js     # JSZip v3.10.1
@@ -20,6 +23,8 @@
 
 ```bash
 node serve.js
+# 或
+npm start
 ```
 
 預設會在 `http://127.0.0.1:8642` 啟動服務，使用瀏覽器開啟該網址即可。
@@ -73,8 +78,8 @@ node serve.js
 
 - **目錄支援**：優先解析 EPUB 3 的 `nav.xhtml`（`toc` 區塊），若無則自動回退解析 EPUB 2 的 `toc.ncx`，再無則顯示章節檔名。
 - **音檔對應規則**（依優先順序）：
-  1. OPF `manifest` 中對應章節編號的 `id="audio<數字>"` 項目。
-  2. 章節內容中的 `<audio src="...">` 或 `<audio><source src="..."></audio>`。
+  1. OPF `manifest` 中對應章節編號的 `id="audio<數字>"` 項目（`audio1` 與 `audio01` 兩種編號皆可）。
+  2. 章節內容中的 `<audio src="...">` 或 `<audio><source src="..."></audio>`（多個 `<source>` 會依序嘗試）。
   3. `audio/<兩位數字>*` 檔名前綴容錯比對。
 - **支援格式**：
   - 音訊：`.mp3`、`.m4a`、`.ogg`、`.wav`
@@ -85,5 +90,17 @@ node serve.js
 ## 安全性設計
 
 - 課文內容渲染於 `<iframe sandbox="allow-same-origin">` 中（不授予 `allow-scripts`，完全禁止電子書內文執行 JavaScript）。
-- 渲染前會先對 HTML 與 CSS 進行消毒，移除 `<script>`、`<iframe>`、`<object>`、`<embed>`、`on*` 事件屬性及危險 URI（如 `javascript:`、`vbscript:`、`data:text/html`）。
-- 內建伺服器限制僅允許 `GET` / `HEAD` 請求，具備路徑遍歷檢查與 `X-Content-Type-Options: nosniff` 標頭。
+- 渲染前會先對 HTML 與 CSS 進行消毒，移除 `<script>`、`<iframe>`、`<object>`、`<embed>`、`<base>`、`<meta>`、`<link>`、`<applet>` 等元素、`on*` 事件屬性與危險 URI（如 `javascript:`、`vbscript:`、`data:text/html`）；inline `style` 屬性亦會經過消毒。
+- CSS 中的 `@import` 僅接受書籍 zip 內部的樣式表；遠端（`http(s)`）、`data:` 與協議相對（`//host/...`）的 `@import` 與 `url()` 一律移除，書籍內文不會向外部發送任何請求。
+- 內建伺服器限制僅允許 `GET` / `HEAD` 請求，具備路徑遍歷檢查與 `X-Content-Type-Options: nosniff` 標頭，並附帶 `Content-Security-Policy` 與 `Referrer-Policy: no-referrer` 作為縱深防禦。
+- 伺服器支援 `ETag` / `If-None-Match`（304）條件式請求，減少重複傳輸。
+- 章節資源（圖片、字型、音檔）以整本書為單位快取為 blob URL，上限 50MB，超出時由舊到新釋放；關閉書籍時全部釋放。
+- 載入書籍期間會阻擋再次選檔 / 拖曳，避免兩本書的解析過程互相覆寫狀態。
+
+## 測試
+
+```bash
+npm test
+```
+
+涵蓋路徑遍歷防護、Range 請求、條件式請求（304）、安全標頭與方法限制等伺服器行為。
