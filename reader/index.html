@@ -1,0 +1,879 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>有聲電子書閱讀器</title>
+<script src="jszip.min.js"></script>
+<style>
+  :root{
+    --bg:#101418; --panel:#181e26; --panel2:#1f2733; --text:#e8edf3;
+    --muted:#8fa0b3; --accent:#4da3ff; --line:#2a3542;
+  }
+  *{box-sizing:border-box}
+  [hidden]{display:none !important}
+  html,body{height:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--text);
+    font-family:"Microsoft JhengHei","PingFang TC","Noto Sans TC",sans-serif;
+    display:flex; flex-direction:column; overflow:hidden;
+  }
+
+  /* ===== 開書畫面 ===== */
+  #welcome{
+    flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center;
+    gap:18px; text-align:center; padding:24px;
+  }
+  #welcome h1{font-size:26px; margin:0}
+  #welcome p{color:var(--muted); margin:0}
+  #openBtn{
+    font-size:18px; padding:14px 34px; border:none; border-radius:12px; cursor:pointer;
+    background:var(--accent); color:#06121f; font-weight:700;
+  }
+  #openBtn:hover{filter:brightness(1.1)}
+  #hint{font-size:13px; color:var(--muted)}
+  #err{color:#ff8f8f; font-size:14px; min-height:18px}
+
+  /* ===== 主畫面 ===== */
+  #app{flex:1; display:flex; flex-direction:column; min-height:0}
+  header{
+    display:flex; align-items:center; gap:10px; padding:8px 12px;
+    background:var(--panel); border-bottom:1px solid var(--line); flex-shrink:0;
+  }
+  header .title{font-weight:700; font-size:15px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  header .spacer{flex:1}
+  .hbtn{
+    background:var(--panel2); color:var(--text); border:1px solid var(--line);
+    border-radius:8px; padding:6px 12px; cursor:pointer; font-size:14px; white-space:nowrap;
+  }
+  .hbtn:hover:not(:disabled){border-color:var(--accent)}
+  button:disabled{opacity:.4; cursor:not-allowed}
+
+  #body{flex:1; display:flex; min-height:0; position:relative}
+
+  /* 目錄側欄 */
+  #toc{
+    width:280px; flex-shrink:0; overflow-y:auto; background:var(--panel);
+    border-right:1px solid var(--line); padding:8px 0; transition:margin .2s;
+  }
+  #toc.hide{display:none}
+  .toc-item{
+    display:block; width:100%; text-align:left; padding:10px 14px; cursor:pointer;
+    background:none; border:none; color:var(--text); font-size:14px;
+    border-bottom:1px solid var(--line); font-family:inherit;
+  }
+  .toc-item:hover{background:var(--panel2)}
+  .toc-item.active{background:var(--panel2); color:var(--accent); font-weight:700}
+
+  /* 內文 */
+  #pageWrap{flex:1; min-width:0; background:#fff}
+  #page{width:100%; height:100%; border:none; display:block; background:#fff}
+
+  /* ===== 播放列 ===== */
+  #bar{
+    display:flex; align-items:center; gap:10px; padding:10px 14px; flex-wrap:wrap;
+    background:var(--panel); border-top:1px solid var(--line); flex-shrink:0;
+  }
+  #bar button.pbtn{
+    background:var(--panel2); border:1px solid var(--line); color:var(--text);
+    border-radius:50%; width:42px; height:42px; font-size:17px; cursor:pointer; flex-shrink:0;
+  }
+  #btnPlay{width:52px !important; height:52px !important; background:var(--accent) !important; color:#06121f !important; font-size:20px !important}
+  #bar button.pbtn:hover:not(:disabled){border-color:var(--accent)}
+  #now{min-width:140px; flex:1; font-size:13px}
+  #now .t{font-weight:700; display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  #now .s{color:var(--muted); font-size:12px}
+  #seek{flex:2; min-width:160px; accent-color:var(--accent)}
+  #time{font-size:12px; color:var(--muted); white-space:nowrap; font-variant-numeric:tabular-nums}
+  #speed,#autoNextLabel{font-size:13px}
+  #speed{background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px}
+  #autoNextLabel{color:var(--muted); display:flex; align-items:center; gap:4px; white-space:nowrap}
+
+  #toast{
+    position:fixed; left:50%; bottom:110px; transform:translateX(-50%);
+    background:#2b3a4d; color:#fff; padding:8px 18px; border-radius:20px; font-size:13px;
+    opacity:0; pointer-events:none; transition:opacity .3s; z-index:50;
+  }
+  #toast.show{opacity:1}
+
+  @media (max-width:720px){
+    #toc{position:absolute; z-index:20; top:0; bottom:0; left:0; box-shadow:4px 0 16px rgba(0,0,0,.5)}
+    #now{min-width:0}
+    #bar{gap:6px; padding:8px}
+  }
+</style>
+</head>
+<body>
+
+<div id="welcome">
+  <h1>🎧 有聲電子書閱讀器</h1>
+  <p>選擇你的 EPUB 有聲書,即可邊看課文邊聽朗讀</p>
+  <button id="openBtn">📖 開啟 EPUB 檔案</button>
+  <div id="hint">也可以直接把 .epub 檔拖曳到這個視窗</div>
+  <div id="err"></div>
+  <small>本 App 完全在你的瀏覽器內運作,書籍檔案不會上傳到任何伺服器。</small>
+  <input type="file" id="fileInput" accept=".epub,application/epub+zip" hidden>
+</div>
+
+<div id="app" hidden>
+  <header>
+    <button class="hbtn" id="menuBtn" aria-label="切換目錄">☰ 目錄</button>
+    <div class="title" id="bookTitle"></div>
+    <div class="spacer"></div>
+    <button class="hbtn" id="fontDown" aria-label="縮小字體" title="縮小字體">A−</button>
+    <button class="hbtn" id="fontUp" aria-label="放大字體" title="放大字體">A+</button>
+    <button class="hbtn" id="closeBtn" aria-label="關閉書籍">✕ 關閉</button>
+  </header>
+  <div id="body">
+    <nav id="toc" aria-label="章節目錄"></nav>
+    <div id="pageWrap"><iframe id="page" sandbox="allow-same-origin" title="章節內容"></iframe></div>
+  </div>
+  <footer id="bar" hidden>
+    <button class="pbtn" id="btnPrev" title="上一課" aria-label="上一課">⏮</button>
+    <button class="pbtn" id="btnPlay" title="播放 / 暫停 (空白鍵)" aria-label="播放或暫停">▶</button>
+    <button class="pbtn" id="btnNext" title="下一課" aria-label="下一課">⏭</button>
+    <div id="now"><span class="t" id="nowTitle">—</span><span class="s" id="nowSub"></span></div>
+    <input type="range" id="seek" min="0" max="100" step="0.1" value="0" aria-label="播放進度">
+    <span id="time">0:00 / 0:00</span>
+    <select id="speed" aria-label="播放速度">
+      <option value="0.75">0.75x</option>
+      <option value="1" selected>1x</option>
+      <option value="1.25">1.25x</option>
+      <option value="1.5">1.5x</option>
+      <option value="2">2x</option>
+    </select>
+    <label id="autoNextLabel"><input type="checkbox" id="autoNext"> 自動下一課</label>
+  </footer>
+</div>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+/* =========================================================
+ *  有聲 EPUB 閱讀器
+ *  流程:選檔 → JSZip 解壓 → 解析 OPF/目錄 → 消毒後用 sandbox iframe 渲染
+ *        → 音檔由主畫面統一播放(進度記憶、自動下一課)
+ * ========================================================= */
+
+const $ = id => document.getElementById(id);
+
+/* ---------- 全域狀態 ---------- */
+let zip = null;            // JSZip 實例
+let opfDir = "";           // OPF 所在目錄,如 "OEBPS/"
+let manifest = {};         // id -> {href, type, props}
+let spine = [];            // 依書脊順序的 [{id, href, props, type}]
+let chapters = [];         // 過濾掉 nav 後的章節
+let tocTitles = {};        // 正規化路徑 -> 標題
+let bookMeta = { title:"", creator:"" };
+let bookKey = "";
+let chapterIdx = -1;
+let chapterAudio = null;   // { path, mime } 或 null
+let pendingPlay = false, pendingSeek = 0, pendingHash = "";
+let chapterLoadSeq = 0;
+let blobUrls = [];         // 本輪章節建立的 blob URL,換頁時釋放
+let resCache = {};         // 章節內資源路徑 -> blob URL
+let saveTick = 0;
+
+function loadFontScale(){
+  const n = Number(localStorage.getItem("ab_font"));
+  return Number.isFinite(n) && n > 0 ? Math.max(0.7, Math.min(1.8, n)) : 1;
+}
+let fontScale = loadFontScale();
+
+const audioEl = new Audio();
+audioEl.preload = "metadata";
+
+/* 恢復播放器偏好 */
+(function initPrefs(){
+  const savedSpeed = localStorage.getItem("ab_speed");
+  if(savedSpeed && [...$("speed").options].some(o => o.value === savedSpeed)){
+    $("speed").value = savedSpeed;
+  }
+  $("autoNext").checked = localStorage.getItem("ab_autonext") === "1";
+})();
+
+/* ---------- 小工具 ---------- */
+function toast(msg){
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(()=>t.classList.remove("show"), 2600);
+}
+function fmt(s){
+  if(!isFinite(s)) s = 0; s = Math.max(0, Math.floor(s));
+  return Math.floor(s/60) + ":" + String(s%60).padStart(2,"0");
+}
+function dirOf(p){ const i = p.lastIndexOf("/"); return i >= 0 ? p.slice(0, i+1) : ""; }
+function baseOf(p){ const i = p.lastIndexOf("/"); return i >= 0 ? p.slice(i+1) : p; }
+/* 相對路徑合併(含 ./ 與 ../) */
+function joinPath(base, rel){
+  const cleanRel = String(rel || "").replace(/^\/+/, "");
+  const parts = (base + cleanRel).split("/");
+  const out = [];
+  for(const p of parts){
+    if(p === "" || p === "."){ continue; }
+    else if(p === "..") out.pop();
+    else out.push(p);
+  }
+  return out.join("/");
+}
+function normKey(p){ return joinPath("", String(p || "").replace(/^\.\//,"")); }
+
+/* 在 zip 中找檔案:先精確比對,再試 URL 解碼、大小寫容錯,最後用「audio/NN」前綴容錯 */
+function findZipFile(rel, baseDir){
+  if(!zip || !rel) return null;
+  const cands = [rel];
+  try{
+    const dec = decodeURIComponent(rel);
+    if(dec !== rel) cands.push(dec);
+  }catch(e){}
+  for(const c of cands){
+    const full = joinPath(baseDir || "", c);
+    const f = zip.file(full);
+    if(f) return f;
+  }
+  // 大小寫容錯比對
+  const lowerCands = cands.map(c => joinPath(baseDir || "", c).toLowerCase());
+  const allNames = Object.keys(zip.files);
+  for(const lc of lowerCands){
+    const hit = allNames.find(n => !zip.files[n].dir && n.toLowerCase() === lc);
+    if(hit) return zip.file(hit);
+  }
+  // 音檔容錯:audio/01_xxx.mp3 → 找同前綴音檔(應對檔名未標準化的書)
+  const m = rel.match(/audio\/(\d{2})[^\/]*\.(mp3|m4a|ogg|wav)$/i);
+  if(m){
+    const prefix = joinPath(baseDir || "", "audio/" + m[1]).toLowerCase();
+    const name = allNames.find(n => n.toLowerCase().startsWith(prefix) && /\.(mp3|m4a|ogg|wav)$/i.test(n));
+    if(name) return zip.file(name);
+  }
+  return null;
+}
+
+/* 讀 zip 內文字檔 */
+async function readText(path){
+  const f = findZipFile(path, "");
+  if(!f) return null;
+  return await f.async("string");
+}
+
+/* 產生資源 blob URL(附 MIME、計入待釋放清單) */
+async function toBlobURL(rel, baseDir, mime, seq){
+  const f = findZipFile(rel, baseDir);
+  if(!f) return null;
+  if(resCache[f.name]) return resCache[f.name];
+  const buf = await f.async("arraybuffer");
+  if(seq != null && seq !== chapterLoadSeq) return null;
+  if(resCache[f.name]) return resCache[f.name];
+  const url = URL.createObjectURL(new Blob([buf], { type: mime || mimeOf(f.name) }));
+  blobUrls.push(url); resCache[f.name] = url;
+  return url;
+}
+
+const MIME = {
+  xhtml:"application/xhtml+xml", html:"text/html", css:"text/css",
+  png:"image/png", jpg:"image/jpeg", jpeg:"image/jpeg", gif:"image/gif",
+  svg:"image/svg+xml", webp:"image/webp",
+  mp3:"audio/mpeg", m4a:"audio/mp4", ogg:"audio/ogg", wav:"audio/wav",
+  ttf:"font/ttf", otf:"font/otf", woff:"font/woff", woff2:"font/woff2"
+};
+function mimeOf(path){ const e = baseOf(path).split(".").pop().toLowerCase(); return MIME[e] || "application/octet-stream"; }
+
+function revokeAllBlobs(){
+  blobUrls.forEach(u => URL.revokeObjectURL(u));
+  blobUrls = [];
+  resCache = {};
+}
+
+function resetAudio(){
+  audioEl.pause();
+  audioEl.removeAttribute("src");
+  audioEl.load();
+}
+
+/* ---------- HTML/CSS 安全消毒 ---------- */
+const DANGEROUS_URI_RE = /^\s*(?:javascript|vbscript):|^\s*data:\s*(?:text\/html|application\/xhtml\+xml)/i;
+
+function sanitizeDoc(root){
+  if(!root) return;
+  root.querySelectorAll("script, noscript, iframe, frame, frameset, object, embed, applet, base, meta, link").forEach(el => el.remove());
+  const all = [root, ...root.querySelectorAll("*")];
+  for(const el of all){
+    for(const attr of [...el.attributes]){
+      const name = attr.name.toLowerCase();
+      if(name.startsWith("on") || name === "srcdoc" || name === "formaction"){
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if(["href", "xlink:href", "src", "poster", "data", "action"].includes(name)){
+        const cleaned = attr.value.replace(/[\u0000-\u001F\u007F\s]+/g, "");
+        if(DANGEROUS_URI_RE.test(cleaned)){
+          el.removeAttribute(attr.name);
+        }
+      }
+    }
+  }
+}
+
+function sanitizeCss(css){
+  return String(css || "")
+    .replace(/<\/\s*style/gi, "")
+    .replace(/expression\s*\(/gi, "disabled(")
+    .replace(/url\(\s*(['"]?)\s*(?:javascript|vbscript):[^)]*\)/gi, "url()");
+}
+
+/* ---------- 目錄解析(支援 EPUB 3 nav.xhtml 與 EPUB 2 toc.ncx) ---------- */
+function recordTocTitle(baseDir, rawHref, title){
+  const pathPart = String(rawHref || "").split("#")[0];
+  const label = String(title || "").replace(/\s+/g, " ").trim();
+  if(!pathPart || !label) return;
+  const key = normKey(joinPath(baseDir, pathPart));
+  if(!tocTitles[key]) tocTitles[key] = label;
+}
+
+async function parseTocTitles(odoc){
+  tocTitles = {};
+  const navItem = Object.values(manifest).find(m => /\bnav\b/.test(m.props) && /xhtml|html/.test(m.type));
+  if(navItem){
+    const navPath = joinPath(opfDir, navItem.href);
+    const navDir = dirOf(navPath);
+    const navText = await readText(navPath);
+    if(navText){
+      const ndoc = new DOMParser().parseFromString(navText, "text/html");
+      const navs = [...ndoc.querySelectorAll("nav")];
+      const tocNav = navs.find(n => {
+        const epubType = (n.getAttribute("epub:type") || n.getAttribute("type") || "").toLowerCase();
+        const role = (n.getAttribute("role") || "").toLowerCase();
+        return /\btoc\b/.test(epubType) || role === "doc-toc";
+      }) || navs[0];
+      if(tocNav){
+        tocNav.querySelectorAll("a[href]").forEach(a => recordTocTitle(navDir, a.getAttribute("href"), a.textContent));
+      }
+    }
+  }
+  if(Object.keys(tocTitles).length > 0) return;
+
+  // EPUB 2 NCX 回退
+  const spineEl = odoc.querySelector("spine");
+  const tocId = spineEl ? spineEl.getAttribute("toc") : "";
+  const ncxItem = (tocId && manifest[tocId]) || Object.values(manifest).find(m => m.type === "application/x-dtbncx+xml");
+  if(ncxItem){
+    const ncxPath = joinPath(opfDir, ncxItem.href);
+    const ncxDir = dirOf(ncxPath);
+    const ncxText = await readText(ncxPath);
+    if(ncxText){
+      const ncxDoc = new DOMParser().parseFromString(ncxText, "text/xml");
+      ncxDoc.querySelectorAll("navPoint").forEach(np => {
+        const lbl = np.querySelector("navLabel > text");
+        const content = np.querySelector("content[src]");
+        if(lbl && content) recordTocTitle(ncxDir, content.getAttribute("src"), lbl.textContent);
+      });
+    }
+  }
+}
+
+/* ---------- 開啟 / 關閉 EPUB ---------- */
+function closeBook(){
+  chapterLoadSeq++;
+  saveProgress();
+  resetAudio();
+  revokeAllBlobs();
+  $("page").srcdoc = "";
+  zip = null; opfDir = ""; manifest = {}; spine = []; chapters = []; tocTitles = {};
+  bookMeta = { title:"", creator:"" }; bookKey = "";
+  chapterIdx = -1; chapterAudio = null;
+  pendingPlay = false; pendingSeek = 0; pendingHash = "";
+  $("toc").innerHTML = "";
+  $("fileInput").value = "";
+  $("app").hidden = true; $("bar").hidden = true; $("welcome").hidden = false;
+  if(new URLSearchParams(location.search).has("src")){
+    const u = new URL(location.href);
+    u.searchParams.delete("src");
+    history.replaceState(null, "", u.pathname + u.search + u.hash);
+  }
+}
+
+async function loadEpub(file){
+  const errEl = $("err");
+  errEl.textContent = "";
+  $("openBtn").disabled = true;
+  $("hint").textContent = "正在解析電子書...";
+  try{
+    const nextZip = await JSZip.loadAsync(file);
+
+    // 1. container.xml → OPF 路徑
+    const containerFile = nextZip.file("META-INF/container.xml");
+    if(!containerFile) throw new Error("找不到 META-INF/container.xml，可能不是有效的 EPUB 檔案");
+    const container = await containerFile.async("string");
+    const cdoc = new DOMParser().parseFromString(container, "text/xml");
+    const rootfile = cdoc.querySelector("rootfile[full-path]");
+    if(!rootfile) throw new Error("container.xml 缺少 rootfile 設定");
+    const opfPath = rootfile.getAttribute("full-path");
+    const nextOpfDir = dirOf(opfPath);
+
+    // 2. OPF → metadata / manifest / spine
+    const opfFile = nextZip.file(opfPath);
+    if(!opfFile) throw new Error("找不到 OPF 檔案：" + opfPath);
+    const opfText = await opfFile.async("string");
+    const odoc = new DOMParser().parseFromString(opfText, "text/xml");
+    if(odoc.querySelector("parsererror")) throw new Error("OPF XML 格式解析失敗");
+
+    // 先切換全域 zip 再進行後續讀取，並清掉上一本書資源
+    chapterLoadSeq++;
+    resetAudio();
+    revokeAllBlobs();
+    zip = nextZip;
+    opfDir = nextOpfDir;
+
+    const getMeta = tag => {
+      const el = odoc.querySelector(tag) || odoc.getElementsByTagNameNS("*", tag)[0];
+      return el ? el.textContent.trim() : "";
+    };
+    bookMeta.title   = getMeta("title") || file.name.replace(/\.epub$/i, "");
+    bookMeta.creator = getMeta("creator");
+
+    manifest = {};
+    odoc.querySelectorAll("manifest > item").forEach(it => {
+      const id = it.getAttribute("id");
+      if(!id) return;
+      manifest[id] = {
+        href: it.getAttribute("href") || "",
+        type: it.getAttribute("media-type") || "",
+        props: it.getAttribute("properties") || ""
+      };
+    });
+    spine = [...odoc.querySelectorAll("spine > itemref")].map(r => {
+      const m = manifest[r.getAttribute("idref")];
+      return m ? { id: r.getAttribute("idref"), href: m.href, props: m.props, type: m.type } : null;
+    }).filter(Boolean);
+
+    // 3. 目錄標題:優先 nav.xhtml,其次 toc.ncx,最後用檔名
+    await parseTocTitles(odoc);
+
+    // 4. 章節清單(排除目錄頁)
+    chapters = spine.filter(s => !/\bnav\b/.test(s.props) && /xhtml|html/.test(s.type));
+    if(chapters.length === 0) throw new Error("此 EPUB 沒有可閱讀的章節");
+
+    bookKey = "ab:" + file.name + ":" + file.size;
+
+    // 5. 顯示 UI + 目錄
+    $("bookTitle").textContent = bookMeta.title + (bookMeta.creator ? "｜" + bookMeta.creator : "");
+    buildToc();
+    $("welcome").hidden = true; $("app").hidden = false; $("bar").hidden = false;
+
+    // 6. 恢復上次進度
+    let start = 0; pendingSeek = 0; pendingPlay = false; pendingHash = "";
+    try{
+      const saved = JSON.parse(localStorage.getItem(bookKey) || "null");
+      if(saved && chapters[saved.ch]){
+        start = saved.ch; pendingSeek = Number(saved.t) || 0;
+        toast("已恢復上次進度");
+      }
+    }catch(e){}
+    await openChapter(start, false);
+  }catch(err){
+    console.error(err);
+    errEl.textContent = "無法開啟此檔案：" + (err && err.message ? err.message : err);
+  }finally{
+    $("openBtn").disabled = false;
+    $("hint").textContent = "也可以直接把 .epub 檔拖曳到這個視窗";
+  }
+}
+
+/* ---------- 目錄 ---------- */
+function chapterLabel(ch, i){
+  if(!ch) return "第 " + (i + 1) + " 節";
+  const key = normKey(joinPath(opfDir, ch.href));
+  return tocTitles[key] || baseOf(ch.href).replace(/\.x?html?$/i,"") || ("章節 " + (i+1));
+}
+
+function buildToc(){
+  const toc = $("toc"); toc.innerHTML = "";
+  chapters.forEach((ch, i) => {
+    const b = document.createElement("button");
+    b.className = "toc-item"; b.textContent = chapterLabel(ch, i);
+    b.addEventListener("click", () => { if(window.innerWidth <= 720) toggleToc(); openChapter(i, false); });
+    toc.appendChild(b);
+  });
+}
+function markToc(){
+  [...$("toc").children].forEach((el, i) => {
+    const isAct = i === chapterIdx;
+    el.classList.toggle("active", isAct);
+    if(isAct) el.setAttribute("aria-current", "true"); else el.removeAttribute("aria-current");
+  });
+  const act = $("toc").querySelector(".active");
+  if(act) act.scrollIntoView({ block: "nearest" });
+}
+function toggleToc(){ $("toc").classList.toggle("hide"); }
+
+/* ---------- 章節解析、資源重寫與渲染 ---------- */
+function parseChapterDom(raw, type){
+  if(/xml/i.test(type || "") || /^\s*<\?xml/i.test(raw)){
+    const xdoc = new DOMParser().parseFromString(raw, "application/xhtml+xml");
+    if(!xdoc.querySelector("parsererror") && xdoc.querySelector("body")){
+      const hdoc = document.implementation.createHTMLDocument("");
+      const xhead = xdoc.querySelector("head");
+      const xbody = xdoc.querySelector("body");
+      if(xhead){
+        for(const node of [...xhead.childNodes]) hdoc.head.appendChild(hdoc.importNode(node, true));
+      }
+      if(xbody){
+        for(const node of [...xbody.childNodes]) hdoc.body.appendChild(hdoc.importNode(node, true));
+      }
+      return hdoc;
+    }
+  }
+  return new DOMParser().parseFromString(raw, "text/html");
+}
+
+function applyFontToIframe(idoc){
+  if(!idoc || !idoc.head) return;
+  let st = idoc.getElementById("reader-font");
+  if(!st){
+    st = idoc.createElement("style");
+    st.id = "reader-font";
+    idoc.head.appendChild(st);
+  }
+  const pct = Math.round(fontScale * 100);
+  st.textContent = `html{font-size:${pct}% !important} body{font-size:1rem !important}`;
+}
+
+function scrollToHash(idoc, hash){
+  if(!idoc || !hash) return;
+  let decoded = hash;
+  try{ decoded = decodeURIComponent(hash); }catch(e){}
+  const target = idoc.getElementById(decoded) || idoc.getElementsByName(decoded)[0];
+  if(target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function handleBookLink(rawHref, chDir, idoc){
+  const href = String(rawHref || "").trim();
+  if(!href) return;
+  if(/^https?:\/\//i.test(href)){
+    window.open(href, "_blank", "noopener,noreferrer");
+    return;
+  }
+  const hashIdx = href.indexOf("#");
+  const pathPart = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
+  const hashPart = hashIdx >= 0 ? href.slice(hashIdx + 1) : "";
+  if(!pathPart){
+    scrollToHash(idoc, hashPart);
+    return;
+  }
+  const targetNorm = normKey(joinPath(chDir, pathPart));
+  let idx = chapters.findIndex(c => normKey(joinPath(opfDir, c.href)) === targetNorm);
+  if(idx < 0){
+    idx = chapters.findIndex(c => baseOf(c.href) === baseOf(pathPart));
+  }
+  if(idx >= 0){
+    if(idx === chapterIdx){
+      scrollToHash(idoc, hashPart);
+    }else{
+      pendingHash = hashPart;
+      openChapter(idx, false);
+    }
+  }else{
+    toast("無法跳轉：" + href);
+  }
+}
+
+async function openChapter(i, autoPlay){
+  if(!chapters.length) return;
+  const seq = ++chapterLoadSeq;
+  i = Math.max(0, Math.min(chapters.length - 1, i));
+  const ch = chapters[i];
+  const chPath = joinPath(opfDir, ch.href);
+  const chDir = dirOf(chPath);
+  const raw = await readText(chPath);
+  if(seq !== chapterLoadSeq) return;
+  if(raw == null){ toast("找不到章節檔案：" + ch.href); return; }
+
+  // 停掉舊音檔、釋放上一章的 blob
+  resetAudio();
+  revokeAllBlobs();
+  chapterIdx = i;
+  pendingPlay = !!autoPlay || pendingPlay;
+
+  const doc = parseChapterDom(raw, ch.type);
+
+  // 找出本章音檔:先比對 manifest 的 audioNN,再退回掃描 <audio src> 與 <audio><source src>
+  chapterAudio = null;
+  const mNum = ch.id.match(/\d+/);
+  if(mNum && manifest["audio" + mNum[0]]){
+    const mAudio = manifest["audio" + mNum[0]];
+    chapterAudio = { path: joinPath(opfDir, mAudio.href), mime: mAudio.type || mimeOf(mAudio.href) };
+  }
+  if(!chapterAudio){
+    const aEl = doc.querySelector("audio[src], audio source[src]");
+    const aSrc = aEl ? aEl.getAttribute("src") : "";
+    if(aSrc){
+      const f = findZipFile(aSrc, chDir);
+      if(f) chapterAudio = { path: f.name, mime: mimeOf(f.name) };
+    }
+  }
+  if(!chapterAudio){
+    pendingPlay = false;
+    pendingSeek = 0;
+  }
+
+  // 重寫樣式表:讀出 CSS、以 CSS 自身目錄改寫其中 url()、消毒後內嵌成 <style>
+  let styleHtml = "";
+  for(const st of doc.querySelectorAll("head style")){
+    const css = await rewriteCssUrls(st.textContent, chDir, seq, new Set());
+    if(seq !== chapterLoadSeq) return;
+    styleHtml += "<style>" + sanitizeCss(css) + "</style>";
+  }
+  for(const link of doc.querySelectorAll('link[rel~="stylesheet"][href]')){
+    const linkHref = link.getAttribute("href");
+    const cf = findZipFile(linkHref, chDir);
+    if(cf){
+      const cssDir = dirOf(cf.name);
+      let css = await cf.async("string");
+      if(seq !== chapterLoadSeq) return;
+      css = await rewriteCssUrls(css, cssDir, seq, new Set([cf.name]));
+      if(seq !== chapterLoadSeq) return;
+      styleHtml += "<style>" + sanitizeCss(css) + "</style>";
+    }
+  }
+
+  // 先消毒內文 DOM，再重寫內文 <style> 與資源 & 把 <audio> 換成播放按鈕
+  sanitizeDoc(doc.body);
+
+  for(const st of doc.body.querySelectorAll("style")){
+    const css = await rewriteCssUrls(st.textContent, chDir, seq, new Set());
+    if(seq !== chapterLoadSeq) return;
+    st.textContent = sanitizeCss(css);
+  }
+
+  for(const el of doc.body.querySelectorAll("img[src], source[src], video[src], video[poster]")){
+    for(const attr of ["src","poster"]){
+      const v = el.getAttribute && el.getAttribute(attr);
+      if(!v || /^(data|blob|https?):/i.test(v)) continue;
+      const url = await toBlobURL(v, chDir, mimeOf(v), seq);
+      if(seq !== chapterLoadSeq) return;
+      if(url) el.setAttribute(attr, url);
+    }
+  }
+  for(const img of doc.body.querySelectorAll("image[href], image")){
+    const attrName = img.hasAttribute("href") ? "href" : (img.hasAttribute("xlink:href") ? "xlink:href" : null);
+    if(!attrName) continue;
+    const v = img.getAttribute(attrName);
+    if(!v || v.startsWith("#") || /^(data|blob|https?):/i.test(v)) continue;
+    const url = await toBlobURL(v, chDir, mimeOf(v), seq);
+    if(seq !== chapterLoadSeq) return;
+    if(url) img.setAttribute(attrName, url);
+  }
+  for(const a of [...doc.body.querySelectorAll("audio")]){
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "play-lesson";
+    btn.textContent = "▶ 播放本課朗讀";
+    a.replaceWith(btn);
+  }
+
+  const page =
+    '<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+    "<style>" +
+    "html{background:#fff} body{margin:0 auto; padding:20px 26px 60px; max-width:760px; line-height:1.9; color:#1c2430}" +
+    "img,svg,video{max-width:100%; height:auto}" +
+    ".play-lesson{display:inline-block; margin:14px 0; padding:12px 26px; font-size:16px; border:none; border-radius:30px; cursor:pointer; background:#2563eb; color:#fff; font-weight:700; font-family:inherit}" +
+    ".play-lesson:active{transform:scale(.97)}" +
+    "</style>" + styleHtml +
+    "</head><body>" + doc.body.innerHTML + "</body></html>";
+
+  const pageEl = $("page");
+  pageEl.onload = () => {
+    if(seq !== chapterLoadSeq) return;
+    const idoc = pageEl.contentDocument;
+    if(!idoc) return;
+    applyFontToIframe(idoc);
+    if(pendingHash){
+      scrollToHash(idoc, pendingHash);
+      pendingHash = "";
+    }
+    idoc.addEventListener("click", e => {
+      const b = e.target.closest && e.target.closest(".play-lesson");
+      if(b){ e.preventDefault(); togglePlay(); return; }
+      const a = e.target.closest && e.target.closest("a[href]");
+      if(a){ e.preventDefault(); handleBookLink(a.getAttribute("href"), chDir, idoc); }
+    }, true);
+    idoc.addEventListener("keydown", handleKeydown);
+  };
+  pageEl.srcdoc = page;
+
+  updateNowUI();
+  markToc();
+  saveProgress();
+
+  // 綁定主播放器音源（在音檔載入完成後再觸發 pendingPlay / pendingSeek，避免與 iframe.onload 競態）
+  if(chapterAudio){
+    const url = await toBlobURL(chapterAudio.path, "", chapterAudio.mime, seq);
+    if(seq !== chapterLoadSeq) return;
+    if(url){
+      audioEl.src = url;
+      audioEl.playbackRate = Number($("speed").value) || 1;
+      if(pendingSeek && audioEl.readyState >= 1){
+        audioEl.currentTime = pendingSeek;
+        pendingSeek = 0;
+      }
+      if(pendingPlay){
+        pendingPlay = false;
+        play();
+      }
+    }else{
+      chapterAudio = null;
+      pendingPlay = false;
+      pendingSeek = 0;
+      updateNowUI();
+    }
+  }
+}
+
+/* CSS 內 @import 與 url() 重寫 */
+async function rewriteCssUrls(css, baseDir, seq, seenCss){
+  // 展開本地 @import
+  const importRe = /@import\s+(?:url\(\s*(['"]?)([^'")]+)\1\s*\)|(['"])([^'"]+)\3)[^;]*;/gi;
+  for(const m of [...css.matchAll(importRe)]){
+    const impHref = (m[2] || m[4] || "").trim();
+    if(!impHref || /^(data|blob|https?):/i.test(impHref)) continue;
+    const f = findZipFile(impHref, baseDir);
+    if(f && !seenCss.has(f.name)){
+      seenCss.add(f.name);
+      const subCss = await f.async("string");
+      if(seq !== chapterLoadSeq) return "";
+      const rewrittenSub = await rewriteCssUrls(subCss, dirOf(f.name), seq, seenCss);
+      if(seq !== chapterLoadSeq) return "";
+      css = css.split(m[0]).join(rewrittenSub);
+    }else{
+      css = css.split(m[0]).join("");
+    }
+  }
+
+  const re = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
+  for(const m of [...css.matchAll(re)]){
+    const v = m[2].trim();
+    if(!v || v.startsWith("#") || /^(data|blob|https?|javascript|vbscript):/i.test(v)) continue;
+    const url = await toBlobURL(v, baseDir, mimeOf(v), seq);
+    if(seq !== chapterLoadSeq) return "";
+    if(url) css = css.split(m[0]).join("url(" + url + ")");
+  }
+  return css;
+}
+
+/* ---------- 播放器 ---------- */
+function updateNowUI(){
+  const ch = chapters[chapterIdx];
+  $("nowTitle").textContent = chapterLabel(ch, chapterIdx);
+  $("nowSub").textContent = chapterAudio ? "🔊 有朗讀音檔" : "此頁無音檔";
+  $("btnPlay").disabled = !chapterAudio;
+  $("btnPlay").textContent = audioEl.paused ? "▶" : "⏸";
+  $("btnPrev").disabled = chapterIdx <= 0;
+  $("btnNext").disabled = chapterIdx >= chapters.length - 1;
+  $("seek").disabled = !chapterAudio;
+  if(!chapterAudio || !isFinite(audioEl.duration)){
+    $("seek").value = 0;
+    $("time").textContent = "0:00 / 0:00";
+  }else{
+    $("seek").value = (audioEl.currentTime / audioEl.duration) * 100 || 0;
+    $("time").textContent = fmt(audioEl.currentTime) + " / " + fmt(audioEl.duration);
+  }
+}
+function play(){ if(!chapterAudio || !audioEl.src) return; audioEl.play().catch(()=>{}); }
+function togglePlay(){ if(!chapterAudio || !audioEl.src) return; audioEl.paused ? play() : audioEl.pause(); }
+
+audioEl.addEventListener("play",  () => updateNowUI());
+audioEl.addEventListener("pause", () => updateNowUI());
+audioEl.addEventListener("loadedmetadata", () => {
+  if(pendingSeek){ audioEl.currentTime = pendingSeek; pendingSeek = 0; }
+  updateNowUI();
+});
+audioEl.addEventListener("timeupdate", () => {
+  if(isFinite(audioEl.duration)){
+    $("seek").value = (audioEl.currentTime / audioEl.duration) * 100 || 0;
+    $("time").textContent = fmt(audioEl.currentTime) + " / " + fmt(audioEl.duration);
+  }
+  if(++saveTick % 5 === 0) saveProgress();
+});
+audioEl.addEventListener("ended", () => {
+  saveProgress();
+  if($("autoNext").checked && chapterIdx < chapters.length - 1){
+    pendingPlay = true; openChapter(chapterIdx + 1, false);
+    toast("自動播放下一課");
+  }else{
+    updateNowUI();
+  }
+});
+
+$("seek").addEventListener("input", e => {
+  if(isFinite(audioEl.duration)) audioEl.currentTime = (e.target.value / 100) * audioEl.duration;
+});
+$("speed").addEventListener("change", e => {
+  audioEl.playbackRate = Number(e.target.value) || 1;
+  try{ localStorage.setItem("ab_speed", e.target.value); }catch(err){}
+});
+$("autoNext").addEventListener("change", e => {
+  try{ localStorage.setItem("ab_autonext", e.target.checked ? "1" : "0"); }catch(err){}
+});
+$("btnPlay").addEventListener("click", togglePlay);
+$("btnPrev").addEventListener("click", () => { if(chapterIdx > 0) openChapter(chapterIdx - 1, false); });
+$("btnNext").addEventListener("click", () => { if(chapterIdx < chapters.length - 1) openChapter(chapterIdx + 1, false); });
+$("menuBtn").addEventListener("click", toggleToc);
+$("closeBtn").addEventListener("click", closeBook);
+$("fontUp").addEventListener("click", () => setFont(fontScale + 0.125));
+$("fontDown").addEventListener("click", () => setFont(fontScale - 0.125));
+function setFont(v){
+  fontScale = Math.max(0.7, Math.min(1.8, Number(v) || 1));
+  try{ localStorage.setItem("ab_font", String(fontScale)); }catch(err){}
+  applyFontToIframe($("page").contentDocument);
+}
+
+/* 進度記憶 */
+function saveProgress(){
+  if(chapterIdx < 0 || !bookKey) return;
+  try{
+    localStorage.setItem(bookKey, JSON.stringify({
+      ch: chapterIdx, t: audioEl.currentTime || 0, at: Date.now()
+    }));
+  }catch(e){}
+}
+window.addEventListener("beforeunload", saveProgress);
+
+/* 鍵盤操作（主頁面與 iframe 共用） */
+function handleKeydown(e){
+  if($("app").hidden) return;
+  const tag = e.target && e.target.tagName;
+  if(tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+  if(e.code === "Space"){
+    if(tag === "BUTTON") return;
+    e.preventDefault(); togglePlay();
+  }
+  else if(e.key === "ArrowLeft" && isFinite(audioEl.duration)){ audioEl.currentTime = Math.max(0, audioEl.currentTime - 10); }
+  else if(e.key === "ArrowRight" && isFinite(audioEl.duration)){ audioEl.currentTime = Math.min(audioEl.duration, audioEl.currentTime + 10); }
+}
+document.addEventListener("keydown", handleKeydown);
+
+/* ---------- 檔案選擇 / 拖曳 ---------- */
+$("openBtn").addEventListener("click", () => $("fileInput").click());
+$("fileInput").addEventListener("change", e => { if(e.target.files[0]) loadEpub(e.target.files[0]); });
+document.addEventListener("dragover", e => { e.preventDefault(); });
+document.addEventListener("drop", e => {
+  e.preventDefault();
+  const f = [...(e.dataTransfer.files || [])].find(f => /\.epub$/i.test(f.name));
+  if(f) loadEpub(f); else toast("請拖入 .epub 檔案");
+});
+
+/* 支援以 ?src=<url> 載入(部署到網站或測試時可用) */
+(async function autoLoad(){
+  const src = new URLSearchParams(location.search).get("src");
+  if(!src) return;
+  try{
+    const res = await fetch(src);
+    if(!res.ok) throw new Error("HTTP " + res.status);
+    const blob = await res.blob();
+    const rawName = src.split("?")[0].split("#")[0].split("/").pop() || "book.epub";
+    await loadEpub(new File([blob], decodeURIComponent(rawName)));
+  }catch(err){ $("err").textContent = "線上載入失敗：" + (err && err.message ? err.message : err); }
+})();
+</script>
+</body>
+</html>
