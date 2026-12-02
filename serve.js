@@ -3,7 +3,9 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 
-const root = path.resolve(__dirname);
+/* 只公開 reader/ 目錄，避免把 .git、serve.js、測試檔等一起外洩 */
+const root = path.resolve(__dirname, "reader");
+const rootReal = fs.realpathSync(root);
 const host = process.env.HOST || "127.0.0.1";
 const port = Number(process.argv[2] || 8642);
 
@@ -39,13 +41,39 @@ const CSP = [
   "script-src 'self' 'unsafe-inline'",
   "font-src 'self' blob:",
   "media-src 'self' blob:",
+  "connect-src 'self' blob: https: http:",
+  "frame-src 'self' blob: about:",
   "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
   "frame-ancestors 'self'"
 ].join("; ");
 
-function sendError(res, code, msg) {
-  res.writeHead(code, { "Content-Type": "text/plain; charset=utf-8" });
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy": CSP,
+  "Cache-Control": "no-cache"
+};
+
+function sendError(res, code, msg, extra) {
+  res.writeHead(code, {
+    ...SECURITY_HEADERS,
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...(extra || {})
+  });
   res.end(msg);
+}
+
+function redirect(res, location) {
+  res.writeHead(302, { ...SECURITY_HEADERS, Location: location });
+  res.end();
+}
+
+function reqQuery(url) {
+  const i = String(url || "").indexOf("?");
+  return i >= 0 ? String(url).slice(i) : "";
 }
 
 /* 把 stream pipe 給 response,任一端出錯時同時銷毀另一端,避免客戶端中斷連線時殘留 */
@@ -58,8 +86,7 @@ function pipeFile(res, file, opts) {
 
 function handler(req, res) {
   if (req.method !== "GET" && req.method !== "HEAD") {
-    res.setHeader("Allow", "GET, HEAD");
-    return sendError(res, 405, "Method Not Allowed");
+    return sendError(res, 405, "Method Not Allowed", { Allow: "GET, HEAD" });
   }
 
   let urlPath;
@@ -69,36 +96,50 @@ function handler(req, res) {
     return sendError(res, 400, "Bad Request");
   }
 
-  if (urlPath === "/") urlPath = "/reader/index.html";
+  if (urlPath === "/" || urlPath === "") return redirect(res, "/reader/" + reqQuery(req.url));
+  if (urlPath === "/reader") return redirect(res, "/reader/" + reqQuery(req.url));
+
   const safePath = urlPath.replace(/^([\\/])+/, "");
-  const file = path.resolve(root, safePath);
-  const rel = path.relative(root, file);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (!safePath.startsWith("reader/")) return sendError(res, 404, "Not found");
+
+  let rel = safePath.slice("reader/".length).replace(/^([\\/])+/, "");
+  if (!rel) rel = "index.html";
+
+  const file = path.resolve(root, rel);
+  const relToRoot = path.relative(root, file);
+  if (relToRoot === ".." || relToRoot.startsWith(".." + path.sep) || path.isAbsolute(relToRoot)) {
     return sendError(res, 403, "Forbidden");
   }
+  // 封鎖隱藏檔/目錄(含 .git)與 . / .. 路徑段
+  if (rel.split(/[\\/]+/).some(seg => seg.startsWith("."))) {
+    return sendError(res, 404, "Not found");
+  }
 
-  fs.stat(file, (err, stats) => {
-    if (err || !stats.isFile()) {
-      return sendError(res, err ? 404 : 403, err ? "Not found" : "Forbidden");
+  // 解析 symlink 後再確認仍位於 reader/ 內，避免以連結逃逸
+  fs.realpath(file, (realErr, realFile) => {
+    if (realErr) return sendError(res, 404, "Not found");
+    const relReal = path.relative(rootReal, realFile);
+    if (relReal === ".." || relReal.startsWith(".." + path.sep) || path.isAbsolute(relReal)) {
+      return sendError(res, 403, "Forbidden");
     }
 
-    const mime = TYPES[path.extname(file).toLowerCase()] || "application/octet-stream";
-    const total = stats.size;
-    const etag = '"' + total + "-" + Math.floor(stats.mtimeMs) + '"';
-    const baseHeaders = {
-      "Content-Type": mime,
-      "Accept-Ranges": "bytes",
-      "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy": CSP,
-      "Cache-Control": "no-cache",
-      "Last-Modified": stats.mtime.toUTCString(),
-      ETag: etag
-    };
+    fs.stat(realFile, (err, stats) => {
+      if (err || !stats.isFile()) {
+        return sendError(res, err ? 404 : 403, err ? "Not found" : "Forbidden");
+      }
 
-    // 條件式請求(Range 與條件式互斥,僅對完整回應做 304)
-    const range = req.headers.range;
-    if (!range) {
+      const mime = TYPES[path.extname(realFile).toLowerCase()] || "application/octet-stream";
+      const total = stats.size;
+      const etag = '"' + total + "-" + Math.floor(stats.mtimeMs) + '"';
+      const baseHeaders = {
+        ...SECURITY_HEADERS,
+        "Content-Type": mime,
+        "Accept-Ranges": "bytes",
+        "Last-Modified": stats.mtime.toUTCString(),
+        ETag: etag
+      };
+
+      // 先處理條件式請求;若未命中再決定完整回應或 Range
       const inm = req.headers["if-none-match"];
       if (inm && inm.split(",").map(s => s.trim()).includes(etag)) {
         res.writeHead(304, baseHeaders);
@@ -112,29 +153,33 @@ function handler(req, res) {
           return res.end();
         }
       }
-      res.writeHead(200, { ...baseHeaders, "Content-Length": total });
-      if (req.method === "HEAD") return res.end();
-      return pipeFile(res, file);
-    }
 
-    const m = /^bytes=(\d*)-(\d*)$/.exec(range);
-    if (!m || (!m[1] && !m[2])) {
-      res.writeHead(416, { "Content-Range": `bytes */${total}` });
-      return res.end();
-    }
-    const start = m[1] ? Number(m[1]) : Math.max(0, total - Number(m[2]));
-    const end = m[1] && m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
-    if (start >= total || start > end || !Number.isFinite(start) || !Number.isFinite(end)) {
-      res.writeHead(416, { "Content-Range": `bytes */${total}` });
-      return res.end();
-    }
-    res.writeHead(206, {
-      ...baseHeaders,
-      "Content-Range": `bytes ${start}-${end}/${total}`,
-      "Content-Length": end - start + 1
+      const range = req.headers.range;
+      if (!range) {
+        res.writeHead(200, { ...baseHeaders, "Content-Length": total });
+        if (req.method === "HEAD") return res.end();
+        return pipeFile(res, realFile);
+      }
+
+      const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!m || (!m[1] && !m[2])) {
+        res.writeHead(416, { ...SECURITY_HEADERS, "Content-Range": `bytes */${total}` });
+        return res.end();
+      }
+      const start = m[1] ? Number(m[1]) : Math.max(0, total - Number(m[2]));
+      const end = m[1] && m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
+      if (start >= total || start > end || !Number.isFinite(start) || !Number.isFinite(end)) {
+        res.writeHead(416, { ...SECURITY_HEADERS, "Content-Range": `bytes */${total}` });
+        return res.end();
+      }
+      res.writeHead(206, {
+        ...baseHeaders,
+        "Content-Range": `bytes ${start}-${end}/${total}`,
+        "Content-Length": end - start + 1
+      });
+      if (req.method === "HEAD") return res.end();
+      return pipeFile(res, realFile, { start, end });
     });
-    if (req.method === "HEAD") return res.end();
-    return pipeFile(res, file, { start, end });
   });
 }
 

@@ -8,12 +8,14 @@
 
 ```text
 .
-├── serve.js             # 簡易靜態檔案伺服器（支援 Range、ETag/304 與基本安全防護）
+├── serve.js             # 簡易靜態檔案伺服器（只公開 reader/，支援 Range、ETag/304 與安全防護）
 ├── package.json         # npm scripts（start / test）
 ├── test/
-│   └── serve.test.js    # 伺服器行為測試（node --test）
+│   ├── serve.test.js    # 伺服器行為測試（node --test）
+│   └── sanitize.test.js # reader CSS 消毒測試（node --test）
 └── reader/
     ├── index.html       # 閱讀器主程式（單一 HTML 檔）
+    ├── sanitize.js      # CSS/URL 消毒共用函式（瀏覽器與 node:test 共用）
     └── jszip.min.js     # JSZip v3.10.1
 ```
 
@@ -33,7 +35,7 @@ node serve.js
 npm start
 ```
 
-預設會在 `http://127.0.0.1:8642` 啟動服務，使用瀏覽器開啟該網址即可。
+預設會在 `http://127.0.0.1:8642` 啟動服務，開啟後會自動導向 `http://127.0.0.1:8642/reader/`。伺服器只公開 `reader/` 目錄，`serve.js`、`test/`、`.git` 等檔案不會被提供。
 
 - **指定連接埠**：
   ```bash
@@ -55,8 +57,9 @@ npm start
 2. **拖曳開啟**：直接將 `.epub` 檔案拖曳到瀏覽器視窗中。
 3. **網址參數自動載入**：透過 `?src=<檔案網址>` 直接載入（外部網域需支援 CORS）：
    ```text
-   http://127.0.0.1:8642/?src=/books/sample.epub
+   http://127.0.0.1:8642/reader/?src=/reader/books/sample.epub
    ```
+   本機檔案請放在 `reader/` 目錄下（例如 `reader/books/sample.epub`），因為內建伺服器只公開該目錄。
 
 ## 操作說明
 
@@ -90,18 +93,19 @@ npm start
 - **支援格式**：
   - 音訊：`.mp3`、`.m4a`、`.ogg`、`.wav`
   - 圖片 / 向量 / 字型：`.png`、`.jpg`、`.jpeg`、`.gif`、`.webp`、`.svg`、`.ttf`、`.otf`、`.woff`、`.woff2`
-  - 超連結：支援章節間跳轉與 `#錨點` 捲動；外部 `http(s)://` 連結會以新分頁開啟。
+  - 超連結：支援章節間跳轉與 `#錨點` 捲動；外部 `http(s)://` 或 `//host/...` 連結會以新分頁開啟。
 - **進度記憶**：自動透過瀏覽器 `localStorage` 依檔名與檔案大小記錄閱讀章節與播放秒數。
 
 ## 安全性設計
 
 - 課文內容渲染於 `<iframe sandbox="allow-same-origin">` 中（不授予 `allow-scripts`，完全禁止電子書內文執行 JavaScript）。
-- 渲染前會先對 HTML 與 CSS 進行消毒，移除 `<script>`、`<iframe>`、`<object>`、`<embed>`、`<base>`、`<meta>`、`<link>`、`<applet>` 等元素、`on*` 事件屬性與危險 URI（如 `javascript:`、`vbscript:`、`data:text/html`）；inline `style` 屬性亦會經過消毒。
-- CSS 中的 `@import` 僅接受書籍 zip 內部的樣式表；遠端（`http(s)`）、`data:` 與協議相對（`//host/...`）的 `@import` 與 `url()` 一律移除，書籍內文不會向外部發送任何請求。
-- 內建伺服器限制僅允許 `GET` / `HEAD` 請求，具備路徑遍歷檢查與 `X-Content-Type-Options: nosniff` 標頭，並附帶 `Content-Security-Policy` 與 `Referrer-Policy: no-referrer` 作為縱深防禦。
+- 渲染前會先對 HTML 與 CSS 進行消毒，移除 `<script>`、`<iframe>`、`<object>`、`<embed>`、`<base>`、`<meta>`、`<link>`、`<applet>` 等元素、`on*` 事件屬性與危險 URI（如 `javascript:`、`vbscript:`、`data:text/html`）；inline `style` 屬性亦會消毒並改寫其中的本地 URL。
+- 遠端（`http(s)`）、協議相對（`//host/...`）、`srcset` 與無法對應到 zip 內檔案的資源一律移除；CSS 中的 `@import` 僅接受書籍 zip 內部的樣式表，`url()` 也只保留本地、`data:` 與 `blob:`，書籍內文不會向外部發送任何請求。
+- 頁面同時透過 HTTP 標頭與 `<meta http-equiv="Content-Security-Policy">` 套用 CSP；即使部署到 GitHub Pages 等無法自訂標頭的環境，仍有第二層資源載入限制。
+- 內建伺服器只公開 `reader/` 目錄，限制僅允許 `GET` / `HEAD` 請求，具備路徑遍歷、隱藏檔與 symlink 逃逸檢查，並附帶 `X-Content-Type-Options: nosniff`、`Content-Security-Policy` 與 `Referrer-Policy: no-referrer` 作為縱深防禦。
 - 伺服器支援 `ETag` / `If-None-Match`（304）條件式請求，減少重複傳輸。
 - 章節資源（圖片、字型、音檔）以整本書為單位快取為 blob URL，上限 50MB，超出時由舊到新釋放；關閉書籍時全部釋放。
-- 載入書籍期間會阻擋再次選檔 / 拖曳，避免兩本書的解析過程互相覆寫狀態。
+- 載入書籍期間會阻擋再次選檔 / 拖曳；關書會取消進行中的載入，避免舊的解析結果覆寫目前畫面。
 
 ## 測試
 
@@ -109,4 +113,4 @@ npm start
 npm test
 ```
 
-涵蓋路徑遍歷防護、Range 請求、條件式請求（304）、安全標頭與方法限制等伺服器行為。
+涵蓋路徑遍歷 / 隱藏檔防護、Range 請求、條件式請求（304）、安全標頭、方法限制、CSS 外部 URL 與 `@import` 消毒等行為。

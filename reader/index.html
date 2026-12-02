@@ -3,8 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' blob:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline' blob:; script-src 'self' 'unsafe-inline'; font-src 'self' blob:; media-src 'self' blob:; connect-src 'self' blob: https: http:; frame-src 'self' blob: about:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>有聲電子書閱讀器</title>
 <script src="jszip.min.js"></script>
+<script src="sanitize.js"></script>
 <style>
   :root{
     --bg:#101418; --panel:#181e26; --panel2:#1f2733; --text:#e8edf3;
@@ -157,6 +159,7 @@
  * ========================================================= */
 
 const $ = id => document.getElementById(id);
+const { sanitizeCss, isExternalUrl, isExternalCssUrl, normalizeCssUrl, CSS_URL_RE, cssUrlValue } = window.ReaderSanitize;
 
 /* ---------- 全域狀態 ---------- */
 let zip = null;            // JSZip 實例
@@ -172,6 +175,7 @@ let chapterAudio = null;   // { path, mime } 或 null
 let pendingPlay = false, pendingSeek = 0;
 let chapterLoadSeq = 0;
 let loadingBook = false;   // 解析中的書,防止拖曳/選檔併發載入
+let bookLoadToken = 0;     // 關書時遞增,讓進行中的 loadEpub 放棄提交
 let draggingSeek = false;  // 進度條拖曳中,抑制 timeupdate 覆寫滑桿位置
 let resCache = {};         // 整本書的資源快取:zip 內路徑 -> blob URL(關書時一次釋放)
 let resCacheOrder = [];    // 依插入順序記錄,超出上限時由舊到新釋放
@@ -181,8 +185,12 @@ const MAX_RES_CACHE_BYTES = 50 * 1024 * 1024; // 資源快取上限 50MB
 let saveTick = 0;
 
 function loadFontScale(){
-  const n = Number(localStorage.getItem("ab_font"));
-  return Number.isFinite(n) && n > 0 ? Math.max(0.7, Math.min(1.8, n)) : 1;
+  try{
+    const n = Number(localStorage.getItem("ab_font"));
+    return Number.isFinite(n) && n > 0 ? Math.max(0.7, Math.min(1.8, n)) : 1;
+  }catch(e){
+    return 1;
+  }
 }
 let fontScale = loadFontScale();
 
@@ -191,11 +199,13 @@ audioEl.preload = "metadata";
 
 /* 恢復播放器偏好 */
 (function initPrefs(){
-  const savedSpeed = localStorage.getItem("ab_speed");
-  if(savedSpeed && [...$("speed").options].some(o => o.value === savedSpeed)){
-    $("speed").value = savedSpeed;
-  }
-  $("autoNext").checked = localStorage.getItem("ab_autonext") === "1";
+  try{
+    const savedSpeed = localStorage.getItem("ab_speed");
+    if(savedSpeed && [...$("speed").options].some(o => o.value === savedSpeed)){
+      $("speed").value = savedSpeed;
+    }
+    $("autoNext").checked = localStorage.getItem("ab_autonext") === "1";
+  }catch(e){}
 })();
 
 /* ---------- 小工具 ---------- */
@@ -310,40 +320,42 @@ function resetAudio(){
 
 /* ---------- HTML/CSS 安全消毒 ---------- */
 const DANGEROUS_URI_RE = /^\s*(?:javascript|vbscript):|^\s*data:\s*(?:text\/html|application\/xhtml\+xml)/i;
+const RESOURCE_ATTRS = ["href", "xlink:href", "src", "poster", "data", "background", "lowsrc", "dynsrc"];
 
 function sanitizeDoc(root){
   if(!root) return;
   root.querySelectorAll("script, noscript, iframe, frame, frameset, object, embed, applet, base, meta, link").forEach(el => el.remove());
   const all = [root, ...root.querySelectorAll("*")];
   for(const el of all){
+    const tag = (el.tagName || "").toLowerCase();
+    const isLink = tag === "a" || tag === "area";
     for(const attr of [...el.attributes]){
       const name = attr.name.toLowerCase();
-      if(name.startsWith("on") || name === "srcdoc" || name === "formaction"){
+      if(name.startsWith("on") || name === "srcdoc" || name === "formaction" || name === "ping" || name === "action"){
         el.removeAttribute(attr.name);
         continue;
       }
       if(name === "style"){
-        // inline style 無法執行腳本,但移除 expression()/javascript: 等 legacy 手法
+        // inline style 不執行腳本,但仍先移除遠端/危險 URL
         el.setAttribute("style", sanitizeCss(attr.value));
         continue;
       }
-      if(["href", "xlink:href", "src", "poster", "data", "action"].includes(name)){
-        const cleaned = attr.value.replace(/[\u0000-\u001F\u007F\s]+/g, "");
-        if(DANGEROUS_URI_RE.test(cleaned)){
-          el.removeAttribute(attr.name);
-        }
+      // srcset 無法逐項改寫成 blob URL,直接移除以免載入遠端資源
+      if(name === "srcset" || name === "imagesrcset"){
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      const cleaned = attr.value.replace(/[\u0000-\u001F\u007F\s]+/g, "");
+      if(DANGEROUS_URI_RE.test(cleaned)){
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if(RESOURCE_ATTRS.includes(name)){
+        if(isLink && (name === "href" || name === "xlink:href")) continue;
+        if(isExternalUrl(attr.value)) el.removeAttribute(attr.name);
       }
     }
   }
-}
-
-function sanitizeCss(css){
-  return String(css || "")
-    .replace(/<\/\s*style/gi, "")
-    .replace(/expression\s*\(/gi, "disabled(")
-    .replace(/url\(\s*(['"]?)\s*(?:javascript|vbscript):[^)]*\)/gi, "url()")
-    // 經 rewriteCssUrls 展開後仍殘留的 @import 一律移除(皆為非本地來源)
-    .replace(/@import[^;]+;/gi, "");
 }
 
 /* ---------- 目錄解析(支援 EPUB 3 nav.xhtml 與 EPUB 2 toc.ncx) ---------- */
@@ -400,6 +412,7 @@ async function parseTocTitles(z, odoc, manifestMap, opfDirectory){
 
 /* ---------- 開啟 / 關閉 EPUB ---------- */
 function closeBook(){
+  bookLoadToken++;
   chapterLoadSeq++;
   saveProgress();
   resetAudio();
@@ -411,6 +424,7 @@ function closeBook(){
   pendingPlay = false; pendingSeek = 0;
   $("toc").innerHTML = "";
   $("fileInput").value = "";
+  $("err").textContent = "";
   $("app").hidden = true; $("bar").hidden = true; $("welcome").hidden = false;
   if(new URLSearchParams(location.search).has("src")){
     const u = new URL(location.href);
@@ -421,6 +435,7 @@ function closeBook(){
 
 async function loadEpub(file){
   if(loadingBook){ toast("正在載入另一本書，請稍候"); return; }
+  const token = ++bookLoadToken;
   const errEl = $("err");
   errEl.textContent = "";
   $("openBtn").disabled = true;
@@ -428,11 +443,13 @@ async function loadEpub(file){
   loadingBook = true;
   try{
     const nextZip = await JSZip.loadAsync(file);
+    if(token !== bookLoadToken) return;
 
     // 1. container.xml → OPF 路徑
     const containerFile = nextZip.file("META-INF/container.xml");
     if(!containerFile) throw new Error("找不到 META-INF/container.xml，可能不是有效的 EPUB 檔案");
     const container = await containerFile.async("string");
+    if(token !== bookLoadToken) return;
     const cdoc = new DOMParser().parseFromString(container, "text/xml");
     const rootfile = cdoc.querySelector("rootfile[full-path]");
     if(!rootfile) throw new Error("container.xml 缺少 rootfile 設定");
@@ -443,6 +460,7 @@ async function loadEpub(file){
     const opfFile = nextZip.file(opfPath);
     if(!opfFile) throw new Error("找不到 OPF 檔案：" + opfPath);
     const opfText = await opfFile.async("string");
+    if(token !== bookLoadToken) return;
     const odoc = new DOMParser().parseFromString(opfText, "text/xml");
     if(odoc.querySelector("parsererror")) throw new Error("OPF XML 格式解析失敗");
 
@@ -472,6 +490,7 @@ async function loadEpub(file){
 
     // 3. 目錄標題:優先 nav.xhtml,其次 toc.ncx,最後用檔名
     const nextTocTitles = await parseTocTitles(nextZip, odoc, nextManifest, nextOpfDir);
+    if(token !== bookLoadToken) return;
 
     // 4. 章節清單(排除目錄頁)
     const nextChapters = nextSpine.filter(s => !/\bnav\b/.test(s.props) && /xhtml|html/.test(s.type));
@@ -479,6 +498,7 @@ async function loadEpub(file){
 
     /* ---- 解析全部成功,此處才一次切換全域狀態 ----
      * 失敗(拋出例外)時不會更動任何全域,舊書狀態保持完整 rollback */
+    saveProgress();
     chapterLoadSeq++;
     resetAudio();
     revokeAllBlobs();
@@ -507,8 +527,11 @@ async function loadEpub(file){
     }catch(e){}
     await openChapter(start, false);
   }catch(err){
+    if(token !== bookLoadToken) return;
     console.error(err);
-    errEl.textContent = "無法開啟此檔案：" + (err && err.message ? err.message : err);
+    const msg = "無法開啟此檔案：" + (err && err.message ? err.message : err);
+    errEl.textContent = msg;
+    if(!$("app").hidden) toast(msg);
   }finally{
     loadingBook = false;
     $("openBtn").disabled = false;
@@ -528,7 +551,7 @@ function buildToc(){
   chapters.forEach((ch, i) => {
     const b = document.createElement("button");
     b.className = "toc-item"; b.textContent = chapterLabel(ch, i);
-    b.addEventListener("click", () => { if(window.innerWidth <= 720) toggleToc(); openChapter(i, false); });
+    b.addEventListener("click", () => { if(window.innerWidth <= 720) toggleToc(); openChapterSafe(i, false); });
     toc.appendChild(b);
   });
 }
@@ -555,6 +578,7 @@ function parseChapterDom(raw, type){
         for(const node of [...xhead.childNodes]) hdoc.head.appendChild(hdoc.importNode(node, true));
       }
       if(xbody){
+        for(const attr of xbody.attributes) hdoc.body.setAttribute(attr.name, attr.value);
         for(const node of [...xbody.childNodes]) hdoc.body.appendChild(hdoc.importNode(node, true));
       }
       return hdoc;
@@ -565,11 +589,11 @@ function parseChapterDom(raw, type){
 
 function applyFontToIframe(idoc){
   if(!idoc || !idoc.head) return;
-  let st = idoc.getElementById("reader-font");
-  if(!st){
+  let st = idoc.__readerFontStyle;
+  if(!st || !idoc.head.contains(st)){
     st = idoc.createElement("style");
-    st.id = "reader-font";
     idoc.head.appendChild(st);
+    idoc.__readerFontStyle = st;
   }
   const pct = Math.round(fontScale * 100);
   st.textContent = `html{font-size:${pct}% !important} body{font-size:1rem !important}`;
@@ -586,8 +610,10 @@ function scrollToHash(idoc, hash){
 function handleBookLink(rawHref, chDir, idoc){
   const href = String(rawHref || "").trim();
   if(!href) return;
-  if(/^(https?:|mailto:|tel:)/i.test(href)){
-    window.open(href, "_blank", "noopener,noreferrer");
+  if(/^(https?:|mailto:|tel:|\/\/)/i.test(href)){
+    const proto = location.protocol === "http:" ? "http:" : "https:";
+    const target = href.startsWith("//") ? proto + href : href;
+    window.open(target, "_blank", "noopener,noreferrer");
     return;
   }
   const hashIdx = href.indexOf("#");
@@ -606,11 +632,18 @@ function handleBookLink(rawHref, chDir, idoc){
     if(idx === chapterIdx){
       scrollToHash(idoc, hashPart);
     }else{
-      openChapter(idx, false, hashPart);
+      openChapterSafe(idx, false, hashPart);
     }
   }else{
     toast("無法跳轉：" + href);
   }
+}
+
+function openChapterSafe(...args){
+  return openChapter(...args).catch(err => {
+    console.error(err);
+    toast("章節載入失敗：" + (err && err.message ? err.message : err));
+  });
 }
 
 async function openChapter(i, autoPlay, hashArg){
@@ -668,6 +701,7 @@ async function openChapter(i, autoPlay, hashArg){
   }
   for(const link of doc.querySelectorAll('link[rel~="stylesheet"][href]')){
     const linkHref = link.getAttribute("href");
+    if(!linkHref || isExternalUrl(linkHref)) continue;
     const cf = findZipFile(linkHref, chDir);
     if(cf){
       const cssDir = dirOf(cf.name);
@@ -679,7 +713,7 @@ async function openChapter(i, autoPlay, hashArg){
     }
   }
 
-  // 先消毒內文 DOM，再重寫內文 <style> 與資源 & 把 <audio> 換成播放按鈕
+  // 先消毒內文 DOM，再重寫內文 <style>、inline style 與資源 & 把 <audio> 換成播放按鈕
   sanitizeDoc(doc.body);
 
   for(const st of doc.body.querySelectorAll("style")){
@@ -688,23 +722,43 @@ async function openChapter(i, autoPlay, hashArg){
     st.textContent = sanitizeCss(css);
   }
 
-  for(const el of doc.body.querySelectorAll("img[src], source[src], video[src], video[poster]")){
-    for(const attr of ["src","poster"]){
+  const inlineStyleEls = [...doc.body.querySelectorAll("[style]")];
+  if(doc.body.hasAttribute("style")) inlineStyleEls.unshift(doc.body);
+  for(const el of inlineStyleEls){
+    const css = el.getAttribute("style");
+    if(!css || !/url\s*\(/i.test(css)) continue;
+    const rewritten = await rewriteCssUrls(css, chDir, seq, new Set());
+    if(seq !== chapterLoadSeq) return;
+    el.setAttribute("style", sanitizeCss(rewritten));
+  }
+
+  const mediaEls = [...doc.body.querySelectorAll("img[src], source[src], video[src], video[poster], track[src], input[src], [background], [lowsrc], [dynsrc]")];
+  if(doc.body.hasAttribute("background")) mediaEls.unshift(doc.body);
+  for(const el of mediaEls){
+    for(const attr of ["src", "poster", "background", "lowsrc", "dynsrc"]){
       const v = el.getAttribute && el.getAttribute(attr);
-      if(!v || /^(data|blob|https?):/i.test(v)) continue;
+      if(!v || v.startsWith("#") || /^(data|blob):/i.test(v)) continue;
+      if(isExternalUrl(v)){ el.removeAttribute(attr); continue; }
       const url = await toBlobURL(v, chDir, mimeOf(v), seq);
       if(seq !== chapterLoadSeq) return;
       if(url) el.setAttribute(attr, url);
+      else el.removeAttribute(attr);
     }
   }
-  for(const img of doc.body.querySelectorAll("image[href], image")){
-    const attrName = img.hasAttribute("href") ? "href" : (img.hasAttribute("xlink:href") ? "xlink:href" : null);
-    if(!attrName) continue;
-    const v = img.getAttribute(attrName);
-    if(!v || v.startsWith("#") || /^(data|blob|https?):/i.test(v)) continue;
-    const url = await toBlobURL(v, chDir, mimeOf(v), seq);
-    if(seq !== chapterLoadSeq) return;
-    if(url) img.setAttribute(attrName, url);
+  for(const img of doc.body.querySelectorAll("image, use, feImage")){
+    for(const attrName of ["href", "xlink:href"]){
+      if(!img.hasAttribute(attrName)) continue;
+      const v = img.getAttribute(attrName);
+      if(!v || v.startsWith("#") || /^(data|blob):/i.test(v)) continue;
+      if(isExternalUrl(v)){ img.removeAttribute(attrName); continue; }
+      const hashIdx = v.indexOf("#");
+      const pathPart = hashIdx >= 0 ? v.slice(0, hashIdx) : v;
+      const hashPart = hashIdx >= 0 ? v.slice(hashIdx) : "";
+      const url = pathPart ? await toBlobURL(pathPart, chDir, mimeOf(pathPart), seq) : null;
+      if(seq !== chapterLoadSeq) return;
+      if(url) img.setAttribute(attrName, url + hashPart);
+      else img.removeAttribute(attrName);
+    }
   }
   for(const a of [...doc.body.querySelectorAll("audio")]){
     const btn = doc.createElement("button");
@@ -713,6 +767,10 @@ async function openChapter(i, autoPlay, hashArg){
     btn.textContent = "▶ 播放本課朗讀";
     a.replaceWith(btn);
   }
+
+  const escapeAttr = v => String(v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  let bodyAttrs = "";
+  for(const attr of doc.body.attributes) bodyAttrs += " " + attr.name + '="' + escapeAttr(attr.value) + '"';
 
   const page =
     '<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">' +
@@ -723,7 +781,7 @@ async function openChapter(i, autoPlay, hashArg){
     ".play-lesson{display:inline-block; margin:14px 0; padding:12px 26px; font-size:16px; border:none; border-radius:30px; cursor:pointer; background:#2563eb; color:#fff; font-weight:700; font-family:inherit}" +
     ".play-lesson:active{transform:scale(.97)}" +
     "</style>" + styleHtml +
-    "</head><body>" + doc.body.innerHTML + "</body></html>";
+    "</head><body" + bodyAttrs + ">" + doc.body.innerHTML + "</body></html>";
 
   const pageEl = $("page");
   pageEl.onload = () => {
@@ -737,7 +795,7 @@ async function openChapter(i, autoPlay, hashArg){
     idoc.addEventListener("click", e => {
       const b = e.target.closest && e.target.closest(".play-lesson");
       if(b){ e.preventDefault(); togglePlay(); return; }
-      const a = e.target.closest && e.target.closest("a[href]");
+      const a = e.target.closest && e.target.closest("a[href], area[href]");
       if(a){ e.preventDefault(); handleBookLink(a.getAttribute("href"), chDir, idoc); }
     }, true);
     idoc.addEventListener("keydown", handleKeydown);
@@ -775,11 +833,11 @@ async function openChapter(i, autoPlay, hashArg){
 /* CSS 內 @import 與 url() 重寫 */
 async function rewriteCssUrls(css, baseDir, seq, seenCss){
   // 展開本地 @import
-  const importRe = /@import\s+(?:url\(\s*(['"]?)([^'")]+)\1\s*\)|(['"])([^'"]+)\3)[^;]*;/gi;
+  const importRe = /@import\s+(?:url\(\s*(['"]?)([^'")]+)\1\s*\)|(['"])([^'"]+)\3)[^;{}]*(?:;|$)/gi;
   for(const m of [...css.matchAll(importRe)]){
-    const impHref = (m[2] || m[4] || "").trim();
+    const impHref = normalizeCssUrl(m[2] || m[4] || "");
     // 非本地(遠端/data:/協議相對)或無法解析的 @import 一律移除,避免書籍內文向外部發請求
-    if(!impHref || /^(data|blob|https?):/i.test(impHref)){
+    if(!impHref || /^(data|blob):/i.test(impHref) || isExternalCssUrl(impHref)){
       css = css.split(m[0]).join("");
       continue;
     }
@@ -796,17 +854,18 @@ async function rewriteCssUrls(css, baseDir, seq, seenCss){
     }
   }
 
-  const re = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
+  const re = new RegExp(CSS_URL_RE.source, "gi");
   for(const m of [...css.matchAll(re)]){
-    const v = m[2].trim();
-    if(!v || v.startsWith("#") || /^(data|blob|https?|javascript|vbscript):/i.test(v)) continue;
-    if(v.startsWith("//")){ // 協議相對的遠端 URL 同樣移除
+    const v = normalizeCssUrl(cssUrlValue(m));
+    if(!v || v.startsWith("#")) continue;
+    if(isExternalCssUrl(v)){ // 遠端、協議相對、危險 scheme 一律清空
       css = css.split(m[0]).join("url()");
       continue;
     }
+    if(/^(data|blob):/i.test(v)) continue;
     const url = await toBlobURL(v, baseDir, mimeOf(v), seq);
     if(seq !== chapterLoadSeq) return "";
-    if(url) css = css.split(m[0]).join("url(" + url + ")");
+    css = css.split(m[0]).join(url ? "url(" + url + ")" : "url()");
   }
   return css;
 }
@@ -848,7 +907,7 @@ audioEl.addEventListener("timeupdate", () => {
 audioEl.addEventListener("ended", () => {
   saveProgress();
   if($("autoNext").checked && chapterIdx < chapters.length - 1){
-    pendingPlay = true; openChapter(chapterIdx + 1, false);
+    pendingPlay = true; openChapterSafe(chapterIdx + 1, false);
     toast("自動播放下一課");
   }else{
     updateNowUI();
@@ -871,8 +930,8 @@ $("autoNext").addEventListener("change", e => {
   try{ localStorage.setItem("ab_autonext", e.target.checked ? "1" : "0"); }catch(err){}
 });
 $("btnPlay").addEventListener("click", togglePlay);
-$("btnPrev").addEventListener("click", () => { if(chapterIdx > 0) openChapter(chapterIdx - 1, false); });
-$("btnNext").addEventListener("click", () => { if(chapterIdx < chapters.length - 1) openChapter(chapterIdx + 1, false); });
+$("btnPrev").addEventListener("click", () => { if(chapterIdx > 0) openChapterSafe(chapterIdx - 1, false); });
+$("btnNext").addEventListener("click", () => { if(chapterIdx < chapters.length - 1) openChapterSafe(chapterIdx + 1, false); });
 $("menuBtn").addEventListener("click", toggleToc);
 $("closeBtn").addEventListener("click", closeBook);
 $("fontUp").addEventListener("click", () => setFont(fontScale + 0.125));
@@ -903,8 +962,8 @@ function handleKeydown(e){
     if(tag === "BUTTON") return;
     e.preventDefault(); togglePlay();
   }
-  else if(e.key === "ArrowLeft" && isFinite(audioEl.duration)){ audioEl.currentTime = Math.max(0, audioEl.currentTime - 10); }
-  else if(e.key === "ArrowRight" && isFinite(audioEl.duration)){ audioEl.currentTime = Math.min(audioEl.duration, audioEl.currentTime + 10); }
+  else if(e.key === "ArrowLeft" && isFinite(audioEl.duration)){ e.preventDefault(); audioEl.currentTime = Math.max(0, audioEl.currentTime - 10); }
+  else if(e.key === "ArrowRight" && isFinite(audioEl.duration)){ e.preventDefault(); audioEl.currentTime = Math.min(audioEl.duration, audioEl.currentTime + 10); }
 }
 document.addEventListener("keydown", handleKeydown);
 
@@ -922,13 +981,22 @@ document.addEventListener("drop", e => {
 (async function autoLoad(){
   const src = new URLSearchParams(location.search).get("src");
   if(!src) return;
+  const startBookToken = bookLoadToken;
   try{
     const res = await fetch(src);
     if(!res.ok) throw new Error("HTTP " + res.status);
     const blob = await res.blob();
+    // 使用者已開書、關書或正在載入時，不要用 ?src 結果覆寫目前畫面
+    if(bookLoadToken !== startBookToken || bookKey || loadingBook || !$("app").hidden) return;
     const rawName = src.split("?")[0].split("#")[0].split("/").pop() || "book.epub";
-    await loadEpub(new File([blob], decodeURIComponent(rawName)));
-  }catch(err){ $("err").textContent = "線上載入失敗：" + (err && err.message ? err.message : err); }
+    let fileName = rawName;
+    try{ fileName = decodeURIComponent(rawName); }catch(e){}
+    await loadEpub(new File([blob], fileName));
+  }catch(err){
+    if(bookLoadToken !== startBookToken || bookKey || loadingBook || !$("app").hidden) return;
+    const msg = "線上載入失敗：" + (err && err.message ? err.message : err);
+    $("err").textContent = msg;
+  }
 })();
 </script>
 </body>
