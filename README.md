@@ -87,9 +87,8 @@ npm start
 
 - **目錄支援**：優先解析 EPUB 3 的 `nav.xhtml`（`toc` 區塊），若無則自動回退解析 EPUB 2 的 `toc.ncx`，再無則顯示章節檔名。
 - **音檔對應規則**（依優先順序）：
-  1. OPF `manifest` 中對應章節編號的 `id="audio<數字>"` 項目（`audio1` 與 `audio01` 兩種編號皆可）。
-  2. 章節內容中的 `<audio src="...">` 或 `<audio><source src="..."></audio>`（多個 `<source>` 會依序嘗試）。
-  3. `audio/<兩位數字>*` 檔名前綴容錯比對。
+  1. 章節內容中的 `<audio src="...">` 或 `<audio><source src="..."></audio>`（多個 `<source>` 會依序嘗試）；找不到該檔時會以 `audio/<兩位數字>*` 檔名前綴容錯比對（`audio/01` 不會誤中 `audio/010`）。
+  2. OPF `manifest` 中對應章節編號的 `id="audio<數字>"` 項目（`audio1` 與 `audio01` 兩種編號皆可）。
 - **支援格式**：
   - 音訊：`.mp3`、`.m4a`、`.ogg`、`.wav`
   - 圖片 / 向量 / 字型：`.png`、`.jpg`、`.jpeg`、`.gif`、`.webp`、`.svg`、`.ttf`、`.otf`、`.woff`、`.woff2`
@@ -101,10 +100,11 @@ npm start
 - 課文內容渲染於 `<iframe sandbox="allow-same-origin">` 中（不授予 `allow-scripts`，完全禁止電子書內文執行 JavaScript）。
 - 渲染前會先對 HTML 與 CSS 進行消毒，移除 `<script>`、`<iframe>`、`<object>`、`<embed>`、`<base>`、`<meta>`、`<link>`、`<applet>` 等元素、`on*` 事件屬性與危險 URI（如 `javascript:`、`vbscript:`、`data:text/html`）；inline `style` 屬性亦會消毒並改寫其中的本地 URL。
 - 遠端（`http(s)`）、協議相對（`//host/...`）、`srcset` 與無法對應到 zip 內檔案的資源一律移除；CSS 中的 `@import` 僅接受書籍 zip 內部的樣式表，`url()` 也只保留本地、`data:` 與 `blob:`，書籍內文不會向外部發送任何請求。
-- 頁面同時透過 HTTP 標頭與 `<meta http-equiv="Content-Security-Policy">` 套用 CSP；即使部署到 GitHub Pages 等無法自訂標頭的環境，仍有第二層資源載入限制。
+- 頁面同時透過 HTTP 標頭與 `<meta http-equiv="Content-Security-Policy">` 套用 CSP；即使部署到 GitHub Pages 等無法自訂標頭的環境，仍有第二層資源載入限制。章節頁（iframe srcdoc）另有更嚴格的 CSP，只允許 `blob:` / `data:` 資源。
 - 內建伺服器只公開 `reader/` 目錄，限制僅允許 `GET` / `HEAD` 請求，具備路徑遍歷、隱藏檔與 symlink 逃逸檢查，並附帶 `X-Content-Type-Options: nosniff`、`Content-Security-Policy` 與 `Referrer-Policy: no-referrer` 作為縱深防禦。
 - 伺服器支援 `ETag` / `If-None-Match`（304）條件式請求，減少重複傳輸。
-- 章節資源（圖片、字型、音檔）以整本書為單位快取為 blob URL，上限 50MB，超出時由舊到新釋放；關閉書籍時全部釋放。
+- 章節資源（圖片、字型）以整本書為單位快取為 blob URL，上限 50MB，超出時由舊到新釋放；音檔不進此快取，只保留目前章節一份，換章時釋放；關閉書籍時全部釋放。
+- 解壓單一檔案設有上限（文字 32MB、二進位 512MB），防止壓縮炸彈耗盡記憶體。
 - 載入書籍期間會阻擋再次選檔 / 拖曳；關書會取消進行中的載入，避免舊的解析結果覆寫目前畫面。
 
 ## 測試
