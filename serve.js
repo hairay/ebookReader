@@ -85,6 +85,16 @@ function pipeFile(res, file, opts) {
 }
 
 function handler(req, res) {
+  try {
+    handle(req, res);
+  } catch (e) {
+    console.error("請求處理錯誤：" + ((e && e.stack) || e));
+    if (!res.headersSent) sendError(res, 500, "Internal Server Error");
+    else res.destroy();
+  }
+}
+
+function handle(req, res) {
   if (req.method !== "GET" && req.method !== "HEAD") {
     return sendError(res, 405, "Method Not Allowed", { Allow: "GET, HEAD" });
   }
@@ -95,6 +105,8 @@ function handler(req, res) {
   } catch (e) {
     return sendError(res, 400, "Bad Request");
   }
+  // null 字元會讓 fs API 同步丟出例外,直接拒絕
+  if (urlPath.includes("\0")) return sendError(res, 400, "Bad Request");
 
   if (urlPath === "/" || urlPath === "") return redirect(res, "/reader/" + reqQuery(req.url));
   if (urlPath === "/reader") return redirect(res, "/reader/" + reqQuery(req.url));

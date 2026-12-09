@@ -183,3 +183,11 @@ test("HEAD 回傳標頭但無內容", async () => {
   assert.ok(Number(res.headers.get("content-length")) > 0);
   assert.equal((await res.arrayBuffer()).byteLength, 0);
 });
+
+/* ---------- 錯誤輸入 ---------- */
+test("null 字元回傳 400 且伺服器仍存活", async () => {
+  for (const p of ["/%00", "/reader/%00", "/reader/x%00.js"]) {
+    assert.equal((await fetch(base + p)).status, 400, p);
+  }
+  assert.equal((await fetch(base + "/reader/")).status, 200);
+});

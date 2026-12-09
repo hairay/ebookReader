@@ -774,6 +774,8 @@ async function openChapter(i, autoPlay, hashArg){
 
   const page =
     '<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">' +
+    // 不依賴伺服器標頭(如 GitHub Pages):書籍內文只能載入本機 blob/data 資源,禁止任何對外請求
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src blob: data:; style-src \'unsafe-inline\'; font-src blob: data:; media-src blob:">' +
     '<meta name="viewport" content="width=device-width, initial-scale=1">' +
     "<style>" +
     "html{background:#fff} body{margin:0 auto; padding:20px 26px 60px; max-width:760px; line-height:1.9; color:#1c2430}" +
