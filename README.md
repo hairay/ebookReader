@@ -87,8 +87,9 @@ npm start
 
 - **目錄支援**：優先解析 EPUB 3 的 `nav.xhtml`（`toc` 區塊），若無則自動回退解析 EPUB 2 的 `toc.ncx`，再無則顯示章節檔名。
 - **音檔對應規則**（依優先順序）：
-  1. 章節內容中的 `<audio src="...">` 或 `<audio><source src="..."></audio>`（多個 `<source>` 會依序嘗試）；找不到該檔時會以 `audio/<兩位數字>*` 檔名前綴容錯比對（`audio/01` 不會誤中 `audio/010`）。
-  2. OPF `manifest` 中對應章節編號的 `id="audio<數字>"` 項目（`audio1` 與 `audio01` 兩種編號皆可）。
+  1. 章節內容中的 `<audio src="...">` 或 `<audio><source src="..."></audio>`（多個 `<source>` 會依序嘗試）：全章只對應到一個音檔時採用該檔；找不到該檔時會以 `audio/<兩位數字>*` 檔名前綴容錯比對（`audio/01` 不會誤中 `audio/010`）。
+  2. 全章對應到多個不同音檔時（例如內文夾帶單字發音），改採 OPF `manifest` 中對應章節編號的 `id="audio<數字>"` 項目（`audio1` 與 `audio01` 兩種編號皆可），沒有才用章節內第一個音檔。
+  3. 章節內容沒有可用音檔時，同樣退回上述 manifest 項目。
 - **支援格式**：
   - 音訊：`.mp3`、`.m4a`、`.ogg`、`.wav`
   - 圖片 / 向量 / 字型：`.png`、`.jpg`、`.jpeg`、`.gif`、`.webp`、`.svg`、`.ttf`、`.otf`、`.woff`、`.woff2`

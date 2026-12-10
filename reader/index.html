@@ -753,9 +753,16 @@ async function openChapter(i, autoPlay, hashArg, seekTo){
 
   const doc = parseChapterDom(raw, ch.type);
 
-  // 找出本章音檔:先用章節內明確寫的 <audio src> / <source src>(最可靠),
-  // 找不到才退回以章節 id 的數字比對 manifest 的 audioNN(相容 audio1 與 audio01)
-  chapterAudio = null;
+  // 找出本章音檔:先收集章節內 <audio src> / <source src> 實際對應到的音檔(最可靠),
+  // 再視情況退回以章節 id 的數字比對 manifest 的 audioNN(相容 audio1 與 audio01)
+  const manifestAudio = () => {
+    const mNum = ch.id.match(/\d+/);
+    if(!mNum) return null;
+    const mA = manifest["audio" + String(Number(mNum[0]))] || manifest["audio" + mNum[0]];
+    if(!mA || !findZipFile(joinPath(opfDir, mA.href), "")) return null;
+    return { path: joinPath(opfDir, mA.href), mime: mA.type || mimeOf(mA.href) };
+  };
+  const inlineAudios = []; // 依出現順序,同一檔不重複
   for(const a of doc.querySelectorAll("audio")){
     const candSrcs = [];
     if(a.getAttribute("src")) candSrcs.push(a.getAttribute("src"));
@@ -765,19 +772,16 @@ async function openChapter(i, autoPlay, hashArg, seekTo){
     for(const cand of candSrcs){
       if(isExternalUrl(cand)) continue;
       const f = findZipFile(cand, chDir);
-      if(f){ chapterAudio = { path: f.name, mime: mimeOf(f.name) }; break; }
-    }
-    if(chapterAudio) break;
-  }
-  if(!chapterAudio){
-    const mNum = ch.id.match(/\d+/);
-    if(mNum){
-      const mA = manifest["audio" + String(Number(mNum[0]))] || manifest["audio" + mNum[0]];
-      if(mA && findZipFile(joinPath(opfDir, mA.href), "")){
-        chapterAudio = { path: joinPath(opfDir, mA.href), mime: mA.type || mimeOf(mA.href) };
+      if(f){
+        if(!inlineAudios.some(x => x.path === f.name)) inlineAudios.push({ path: f.name, mime: mimeOf(f.name) });
+        break;
       }
     }
   }
+  // 全章只對應到一個音檔時最可靠;對應到多個不同音檔(如內文夾帶單字發音)時,
+  // 優先 manifest 的整課朗讀,沒有才用第一個
+  const manifestFirst = inlineAudios.length > 1 ? manifestAudio() : null;
+  chapterAudio = manifestFirst || inlineAudios[0] || manifestAudio();
   if(!chapterAudio){
     pendingPlay = false;
     pendingSeek = 0;
