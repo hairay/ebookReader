@@ -278,14 +278,60 @@ function entrySize(f){
   const n = f && f._data && f._data.uncompressedSize;
   return Number.isFinite(n) ? n : 0;
 }
+function entryTooLargeError(f, limit){
+  const err = new Error("檔案過大，已略過：" + f.name + "（上限 " + Math.round(limit / 1048576) + "MB）");
+  err.tooLarge = true; // 供 binary 路徑辨識:資源捨棄即可,不算載入失敗
+  return err;
+}
+/* 標頭宣告值可被竄改,只用來快速拒絕;真正的上限由串流解壓時的實際位元組數把關 */
 function checkEntrySize(f, limit){
-  if(entrySize(f) > limit){
-    throw new Error("檔案過大，已略過：" + f.name + "（" + Math.round(entrySize(f) / 1048576) + "MB）");
-  }
+  if(entrySize(f) > limit) throw entryTooLargeError(f, limit);
+}
+/* 串流解壓 zip 項目為 Uint8Array 區塊:實際解壓量一超過 limit 就暫停串流並失敗,
+ * 避免偽造標頭大小的壓縮炸彈把整份內容解壓完才被發現 */
+function readEntryChunks(f, limit){
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0, settled = false;
+    const stream = f.internalStream("uint8array");
+    const fail = err => {
+      if(settled) return;
+      settled = true;
+      chunks.length = 0;
+      stream.pause();
+      reject(err);
+    };
+    stream.on("data", c => {
+      if(settled) return; // 暫停生效前的其餘區塊直接丟棄
+      total += c.length;
+      if(total > limit) return fail(entryTooLargeError(f, limit));
+      chunks.push(c);
+    }).on("error", fail).on("end", () => {
+      if(settled) return;
+      settled = true;
+      resolve(chunks);
+    }).resume();
+  });
+}
+async function readEntryBytes(f, limit){
+  const chunks = await readEntryChunks(f, limit);
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let off = 0;
+  for(const c of chunks){ out.set(c, off); off += c.length; }
+  return out;
 }
 async function readEntryText(f){
   checkEntrySize(f, MAX_TEXT_ENTRY_BYTES);
-  return await f.async("string");
+  return new TextDecoder("utf-8").decode(await readEntryBytes(f, MAX_TEXT_ENTRY_BYTES));
+}
+/* 讀 binary 項目為 Uint8Array 區塊;超出上限(含偽造標頭)時回傳 null,其他錯誤照常拋出 */
+async function readBinaryParts(f){
+  try{
+    return await readEntryChunks(f, MAX_BINARY_ENTRY_BYTES);
+  }catch(err){
+    if(err && err.tooLarge) return null;
+    throw err;
+  }
 }
 
 /* 讀 zip 內文字檔(z 可省略,預設為目前開啟的書) */
@@ -296,12 +342,13 @@ async function readText(z, path){
 }
 
 /* 產生資源 blob URL 並放入整本書的快取(超出 50MB 時由舊到新釋放) */
-function cacheBlob(f, buf, mime){
-  const url = URL.createObjectURL(new Blob([buf], { type: mime }));
+function cacheBlob(f, parts, mime){
+  const bytes = parts.reduce((n, c) => n + c.byteLength, 0);
+  const url = URL.createObjectURL(new Blob(parts, { type: mime }));
   resCache[f.name] = url;
   resCacheOrder.push(f.name);
-  resCacheSizes[f.name] = buf.byteLength;
-  resCacheBytes += buf.byteLength;
+  resCacheSizes[f.name] = bytes;
+  resCacheBytes += bytes;
   while(resCacheBytes > MAX_RES_CACHE_BYTES && resCacheOrder.length > 1){
     const oldest = resCacheOrder.shift();
     URL.revokeObjectURL(resCache[oldest]);
@@ -316,10 +363,10 @@ async function toBlobURL(rel, baseDir, mime, seq){
   if(!f) return null;
   if(resCache[f.name]) return resCache[f.name];
   if(entrySize(f) > MAX_BINARY_ENTRY_BYTES) return null;
-  const buf = await f.async("arraybuffer");
-  if(seq != null && seq !== chapterLoadSeq) return null;
+  const parts = await readBinaryParts(f);
+  if(!parts || (seq != null && seq !== chapterLoadSeq)) return null;
   if(resCache[f.name]) return resCache[f.name]; // 等待期間可能已被其他請求填入
-  return cacheBlob(f, buf, mime || mimeOf(f.name));
+  return cacheBlob(f, parts, mime || mimeOf(f.name));
 }
 
 const MIME = {
@@ -350,9 +397,9 @@ function resetAudio(){
 async function loadAudioBlobURL(path, mime, seq){
   const f = findZipFile(path, "");
   if(!f || entrySize(f) > MAX_BINARY_ENTRY_BYTES) return null;
-  const blob = await f.async("blob");
-  if(seq !== chapterLoadSeq) return null;
-  audioBlobUrl = URL.createObjectURL(new Blob([blob], { type: mime || mimeOf(f.name) }));
+  const parts = await readBinaryParts(f);
+  if(!parts || seq !== chapterLoadSeq) return null;
+  audioBlobUrl = URL.createObjectURL(new Blob(parts, { type: mime || mimeOf(f.name) }));
   return audioBlobUrl;
 }
 
