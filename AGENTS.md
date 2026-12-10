@@ -27,6 +27,6 @@
 - `reader/index.html` has a meta CSP mirroring `serve.js`; keep both in sync and do not widen `img-src` to remote hosts.
 - The chapter iframe `srcdoc` carries its own stricter CSP (`default-src 'none'`, only `blob:`/`data:` for images, fonts, media). It is intentionally stricter than the page CSP; do not loosen it to match.
 - Async chapter loads are guarded by `chapterLoadSeq`; re-check it after every `await`. Concurrent book loads are blocked by `loadingBook`, and `bookLoadToken` cancels a load on close.
-- Chapter resources (images, fonts) use blob URLs with a 50MB cache, evicted oldest-first and fully revoked on close. Chapter audio is kept out of that cache in `audioBlobUrl` and revoked by `resetAudio()`. Do not leak blob URLs across books.
+- Chapter resources (images, fonts) use blob URLs with a 50MB cache, evicted oldest-first and fully revoked on close. Chapter audio is kept out of that cache in `audioBlobUrl` and revoked by `resetAudio()`. Do not leak blob URLs across books. `<source>` elements inside `<audio>` are skipped by the media rewrite in `openChapter`; the whole `<audio>` becomes a play button and its file is loaded only by `loadAudioBlobURL`.
 - Zip entries are size-checked (`readEntryText`, `entrySize`) before decompression; read text entries through `readEntryText`, not `f.async("string")`.
 - `serve.js` behavior is security-tested (GET/HEAD only, traversal/hidden-file/symlink protection, Range 206/416, 304 handling, CSP/nosniff/referrer headers). Update tests with server changes.

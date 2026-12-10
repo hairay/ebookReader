@@ -698,7 +698,7 @@ async function openChapter(i, autoPlay, hashArg, seekTo){
   if(seq !== chapterLoadSeq) return;
   if(raw == null){ toast("找不到章節檔案：" + ch.href); return; }
 
-  // 停掉舊音檔(資源快取為整本書生命週期,換頁時不釋放,關書/換書才 revoke)
+  // 停掉舊音檔並釋放其 blob URL(圖片/字型的資源快取為整本書生命週期,關書/換書才 revoke)
   resetAudio();
   chapterIdx = i;
   pendingPlay = !!autoPlay;
@@ -776,7 +776,9 @@ async function openChapter(i, autoPlay, hashArg, seekTo){
     el.setAttribute("style", sanitizeCss(rewritten));
   }
 
-  const mediaEls = [...doc.body.querySelectorAll("img[src], source[src], video[src], video[poster], track[src], input[src], [background], [lowsrc], [dynsrc]")];
+  // <audio> 內的 <source> 稍後會隨 <audio> 一起換成播放按鈕:音檔由主播放器載入,不進 50MB 資源快取
+  const inAudio = el => el.tagName === "SOURCE" && !!el.parentElement && el.parentElement.tagName === "AUDIO";
+  const mediaEls = [...doc.body.querySelectorAll("img[src], source[src], video[src], video[poster], track[src], input[src], [background], [lowsrc], [dynsrc]")].filter(el => !inAudio(el));
   if(doc.body.hasAttribute("background")) mediaEls.unshift(doc.body);
   for(const el of mediaEls){
     for(const attr of ["src", "poster", "background", "lowsrc", "dynsrc"]){
